@@ -176,11 +176,13 @@ public class MicrosoftIndex {
             if (id == 0)
                 id = stableHash(centerLat, centerLon);
 
-            return new OsmStructureIndex.OsmStructure(
+            OsmStructureIndex.OsmStructure s = new OsmStructureIndex.OsmStructure(
                     OsmStructureIndex.StructureType.BUILDING,
                     osmSubType, name, nodes, true, id,
                     wallMaterial, numFloors, height,
                     roofShape, roofMaterial, null, 0, false);
+            s.osmElementType = osmId > 0 ? "way" : "microsoft";
+            return s;
         }
 
         private static String mapSubtype(String subtype, String buildingClass) {

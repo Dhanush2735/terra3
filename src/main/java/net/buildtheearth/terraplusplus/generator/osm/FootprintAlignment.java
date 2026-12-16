@@ -351,6 +351,7 @@ public final class FootprintAlignment {
             List<OsmStructureIndex.OsmStructure> refs) {
         if (cand == null || refs == null) return false;
         for (OsmStructureIndex.OsmStructure s : refs) {
+            if (s.underground) continue;
             if (s.type != OsmStructureIndex.StructureType.BUILDING
                     && s.type != OsmStructureIndex.StructureType.BUILDING_PART)
                 continue;
@@ -401,6 +402,7 @@ public final class FootprintAlignment {
         List<Print> out = new ArrayList<>();
         if (list == null) return out;
         for (OsmStructureIndex.OsmStructure s : list) {
+            if (s.underground) continue;
             if (s.type != OsmStructureIndex.StructureType.BUILDING
              && s.type != OsmStructureIndex.StructureType.BUILDING_PART)
                 continue;
@@ -507,6 +509,10 @@ public final class FootprintAlignment {
             List<OsmStructureIndex.OsmStructure> structures) {
         if (p == null || structures == null) return false;
         for (OsmStructureIndex.OsmStructure s : structures) {
+            // Key:layer + tunnel/location=underground rule:
+            // Deep highway/railway tunnels run beneath above-ground
+            // buildings and must never reject surface footprints.
+            if (s.tunnel || s.underground) continue;
             double half = roadHalfWidthM(s);
             if (half <= 0) continue;
             if (s.nodes == null || s.nodes.length < 2) continue;

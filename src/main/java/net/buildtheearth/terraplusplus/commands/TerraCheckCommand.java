@@ -1819,6 +1819,42 @@ public class TerraCheckCommand {
                             + " noTagGuessed=%d tallestBlocks=%d",
                             bCount, taggedLevels, taggedHeight,
                             guessed, tallest));
+                    int lBridges = 0, lRoadTunnels = 0,
+                        lRailTunnels = 0, lUndergroundBld = 0,
+                        lPassages = 0, lExplicitLayer = 0,
+                        lIgnoredBareLayer = 0;
+                    for (OsmStructureIndex.OsmStructure s : list) {
+                        if (s.layer != 0) {
+                            lExplicitLayer++;
+                            if (!s.hasValidLayerContext)
+                                lIgnoredBareLayer++;
+                        }
+                        if (s.buildingPassage) lPassages++;
+                        switch (s.type) {
+                            case BRIDGE -> lBridges++;
+                            case ROAD, FOOTWAY, CYCLEWAY -> {
+                                if (s.tunnel || s.underground)
+                                    lRoadTunnels++;
+                            }
+                            case RAILWAY -> {
+                                if (s.tunnel || s.underground)
+                                    lRailTunnels++;
+                            }
+                            case BUILDING, BUILDING_PART -> {
+                                if (s.underground)
+                                    lUndergroundBld++;
+                            }
+                            default -> {}
+                        }
+                    }
+                    log(String.format(
+                            "TEST here LAYER: bridges=%d roadTunnels=%d"
+                            + " railTunnels=%d undergroundBuildings=%d"
+                            + " buildingPassages=%d explicitLayer=%d"
+                            + " bareInvalidLayerIgnored=%d",
+                            lBridges, lRoadTunnels, lRailTunnels,
+                            lUndergroundBld, lPassages,
+                            lExplicitLayer, lIgnoredBareLayer));
                     // The Charminar regression check, built into
                     // the plain /terracheck run (owner types
                     // nothing extra): how did the real parser
@@ -3309,10 +3345,14 @@ public class TerraCheckCommand {
         return String.format(
                 "osmId=%d type=%s sub=%s name=%s levels=%d height=%.1f"
                 + " resolvedBlocks=%d minBlocks=%d colour=%s"
-                + " material=%s roof=%s layer=%d parent=%d years=%d..%d",
+                + " material=%s roof=%s layer=%d level=%s tunnel=%s"
+                + " shape=%s underground=%s passage=%s validLayerCtx=%s"
+                + " parent=%d years=%d..%d",
                 s.osmId, s.type, s.subType, s.name, s.levels, s.height,
                 s.resolvedHeightBlocks(), s.minHeightBlocks(),
                 s.colour, s.material, s.roofShape, s.layer,
+                s.levelTag, s.tunnel, s.tunnelShape, s.underground,
+                s.buildingPassage, s.hasValidLayerContext,
                 s.parentOsmId, s.startYear, s.endYear);
     }
 

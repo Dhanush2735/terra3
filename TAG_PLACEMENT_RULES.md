@@ -1,0 +1,59 @@
+# Placement tags: status and rules (25-tag set)
+
+Scope: the 25 tags the user chose that decide where generated blocks go (underground, level, elevated, indoor).
+Usage counts: Taginfo, all keys (`/home/user/taginfo/keys_all.csv.gz`, read 2026-12-04).
+Code status: checked against `OsmStructureIndex.java` and `OsmLayerRules.java` on 2026-12-04.
+
+Defaults used (user answered "no" to rule-design confirmation, so these defaults apply):
+- `location` underground/underwater wins over other tags.
+- `layer` and `level`: `level` wins on footways and stairs; `layer` decides depth for tunnels and subways.
+- Level tags alone do not change a building's underground state, except the fully-underground rule below.
+
+| # | Tag | Taginfo uses | Code status | Rule |
+|---|---|---|---|---|
+| 1 | `location` | 4.4M | read | `underground` / `underwater` override other tags |
+| 2 | `layer` | 16.5M | read | common depth source for all buried features (user rule); crossing order otherwise |
+| 3 | `level` | 2.5M | read | depth only when a building is involved (user rule); not used for plain footways (conflicts with footway join fix, open) |
+| 4 | `indoor` | 1.1M | read | indoor room/area: no surface placement |
+| 5 | `covered` | 2.5M | read | roofed passage; no depth change |
+| 6 | `tunnel` | 6.1M | read | `culvert` and `building_passage` = surface passage; other active values = buried |
+| 7 | `tunnel:structure` | - | read | shape hint for tunnels (box, cut_and_cover, etc.) |
+| 8 | `bridge` | 7.4M | read | elevated surface; wins over `layer` for surface features |
+| 9 | `bridge:structure` | - | read | bridge shape hint |
+| 10 | `cutting` | 0.09M | read | relief only; no depth change |
+| 11 | `embankment` | 0.3M | read | relief only; no depth change |
+| 12 | `incline` | 1.8M | read | relief only; no depth change |
+| 13 | `building:levels` | 44.4M | read | above-ground floors only (OSM wiki) |
+| 14 | `building:levels:underground` | 0.9M | **read (added 2026-12-04)** | with `building:levels=0` and value >= 1, the building is fully underground (station hall, way/relation 1158884368) |
+| 15 | `building:part` | 5.0M | read | building part; same rules as `building` |
+| 16 | `height` | 28.5M | read | vertical extent only |
+| 17 | `min_height` | 0.3M | read | vertical extent only |
+| 18 | `highway` | 3rd most used key | read | road/footway type; underground rule via tunnel/location/level |
+| 19 | `railway` | 58th | read | rail type; subway via `subway` and `layer` |
+| 20 | `subway` | 0.08M | read | marks subway elements |
+| 21 | `entrance` | 5.6M | read | stair or entrance marker |
+| 22 | `door` | 0.5M | read | stair or entrance marker |
+| 23 | `handrail` | 0.75M | read | stair feature |
+| 24 | `conveying` | 0.04M | read | escalator/moving-walk feature |
+| 25 | `escalator` | 0.0001M | read | escalator feature |
+
+Not in the set (kept unused for placement): `level:ref` (label only), `roof:levels` (roof only), `addr:floor` (labels only).
+
+## Implemented so far
+- **Layer first (earlier decision):** `OsmLayerRules.levelBoundsForDepth(layer, level)` returns no level bounds when `layer <= -1`. Still in code.
+- **Station hall by tags (2026-12-04, step 1):** added `OsmLayerRules.isFullyUndergroundByLevelTags(levelsRaw, undergroundLevelsRaw)`; `OsmStructureIndex.java` reads `building:levels:underground` and ORs the result into `parsed.underground` for buildings. Underground buildings use the existing underground placement path (`placeUnifiedTunnel`). Backup of the three files before this edit: `/home/user/B/terra3/backup_tags_step1/`.
+  - Not yet tested in game. Compile check: Java 11 cannot parse existing `case ... ->` code (32 errors in the untouched file as well), so this is not a real build check.
+  - This covers the footpath point 28.632893, 77.219703 only if the station is building `1158884368` with `building:levels=0` and `building:levels:underground=2` in the download. The four footpaths outside the hall are not covered.
+
+## Stairs (draft, not in code)
+Source: way 164675824 (tags `layer=-1`, `level=0;-1`, `incline=up`, `step_count=40`) and its connected ways (API check).
+- A stair with a `level` range takes its floors from that range: start floor = lower end, end floor = upper end, along the way direction when `incline=up`. Depth = deepest floor in the range.
+- `layer` only decides the depth when no `level` range is present.
+- `step_count=*` sets the rise when present; the current fallback guess is used when it is not.
+- Dry run on the Delhi map (`/home/user/steps_check/stair_level_dry_run.py`): 73 stairs, 35 with a `level` tag, 20 would change depth. 15 of the 20 go from layer -4 to level -1. This needs a decision (see below).
+- Not in code. No Java edit made.
+
+## Open items
+- Decide layer vs level for stairs. The 20 changes depend on it.
+- Check that the tags above are downloaded (Overpass key selection). Secondary gap from earlier notes.
+- Remove the `[level0-diag]` diagnostic only after user approval.

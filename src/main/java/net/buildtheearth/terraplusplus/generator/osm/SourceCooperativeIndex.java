@@ -154,13 +154,15 @@ public class SourceCooperativeIndex {
          * with that constant too.
          */
         public OsmStructureIndex.OsmStructure toOsmStructure() {
-            return new OsmStructureIndex.OsmStructure(
+            OsmStructureIndex.OsmStructure s = new OsmStructureIndex.OsmStructure(
                 OsmStructureIndex.StructureType.BUILDING, "yes", null, nodes, true, uniqueId,
                 null,      // material  - unknown, generator picks by subtype/hash
                 0,         // levels    - unknown, generator uses estimateLevels()
                 0,         // height    - unknown, generator uses levels*FLOOR_HEIGHT
                 null,      // roofShape - unknown, generator uses resolveRoofType()
                 null, null, 0, false);
+            s.osmElementType = "vida";
+            return s;
         }
     }
 

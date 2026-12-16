@@ -5,33 +5,38 @@
 If a future chat starts blank or says "create new chat", do NOT
 explain everything again. Just paste this one line:
 
-> Read /home/user/B/terra3/START_HERE_NEW_CHAT.md and continue
-> from there. Do not make me re-explain.
+> Read /home/user/B/terra3/START_HERE_NEW_CHAT.md and
+> /home/user/B/terra3/HOW_TO_WORK_LIKE_THIS_AGENT.md and continue
+> from there in the exact same way. Do not make me re-explain.
 
-This file is the memory. Keep it. After every test result, the
-assistant must update this file and COASTLINE_MISSING_SEA.md,
-so the memory lives in files, not in one chat.
+This file is the memory, and HOW_TO_WORK_LIKE_THIS_AGENT.md is the
+exact playbook for how to think, research, code, build, and decode
+world saves. Keep both. After every test result, the assistant must
+update this file so the memory lives in files, not in one chat.
 
 ---
 
 ## FOR THE FUTURE ASSISTANT (read fully before doing anything)
 
 You are continuing a long project. The owner has already explained
-everything once. Do not ask them to repeat it. Read this file,
-then read the record files listed below, then continue.
+everything once. Do not ask them to repeat it. FIRST read this file
+AND `/home/user/B/terra3/HOW_TO_WORK_LIKE_THIS_AGENT.md`, then read
+the latest record files (`TUNNEL_SYSTEM_SOLVED.md` and
+`NEWWORLD47_TUNNEL_RESEARCH.md`), then continue seamlessly.
 
 ### The project
 
-- Terra++ Forge mod ("Terra3") — real Earth in Minecraft.
+- Terra++ Forge mod ("Terra3") — real Earth in Minecraft (Forge 1.20.1).
 - Source root: /home/user/B/terra3/
 - Correct Java root:
   src/main/java/net/buildtheearth/terraplusplus/
-- This sandbox CANNOT build the full Forge mod. The owner builds
-  with `gradle jarJar` and tests in Minecraft. The owner's game
-  log is the final proof.
-- Sandbox JDK 17 (needed for parse checks) may be at
-  /tmp/jdk-17/bin/javac — if missing, re-download from Adoptium.
-  Sandbox default JDK is too old and gives false errors.
+- **This sandbox CAN build the full reobfuscated Forge 1.20.1 `.jar`!**
+  Use Temurin JDK 17 in `/var/tmp/jdk17` + `GRADLE_USER_HOME=/var/tmp/.gradle`
+  with `-Dorg.gradle.jvmargs="-Xmx800m -XX:MaxMetaspaceSize=256m" -Dorg.gradle.workers.max=1 --max-workers=1`
+  (exact commands in `HOW_TO_WORK_LIKE_THIS_AGENT.md`). Always copy the
+  built jar out of `build/libs/` to `/home/user/terraplusplus-2.0.0-alpha.jar`
+  because `build/` is excluded from workspace snapshots. The owner's
+  in-game world save + eyes remain the final proof.
 
 ### Standing rules from the owner (never break these)
 
@@ -923,6 +928,189 @@ chat. These files are how we make sure that never happens.
   jarJar, Juhu boundary chunk, plain /terracheck: expect scanUs
   31.9 -> ~1-3, paintGridMs 136.6 -> low tens or less, shore
   looks unchanged. Full-mod compile proof = owner Gradle build.
+- 2026-11-28 OSM `Key:layer` SOLVED (per OSM Wiki `Key:layer`):
+  New `OsmLayerRules.java` + updates across `OsmStructureIndex`,
+  `OhmStructureIndex`, `OsmWaterIndex`, `OhmWaterIndex`,
+  `FootprintAlignment`, `TerraChunkGenerator`, `OsmStructureGenerator`,
+  and `TerraCheckCommand` (`TEST here LAYER`). Negative `layer` alone
+  no longer deletes surface buildings or buries open railways/rivers;
+  `location=underground` / buried `tunnel=*` controls subterranean
+  features; road/footway/cycleway/rail tunnels stack cleanly by
+  `effectiveTunnelLevel` (`-1..-5`), pass beneath riverbeds without
+  breaking water, and never block surface buildings, trees, doors, or
+  bridge piers; `tunnel=building_passage` carves ground-floor archways;
+  culvert/covered/underground waterways no longer cut open trenches;
+  `man_made=bridge` donates positive `layer` to unlayered bridge ways
+  and OHM bridges are no longer shadowed by `highway`/`railway`.
+  PROVEN IN SANDBOX: full Forge `./gradlew build` BUILD SUCCESSFUL on
+  JDK 17 (`terraplusplus-2.0.0-alpha.jar` built) + `TestOsmLayerRules`
+  56/56 checks passed. Record: `OSM_LAYER_SOLVED.md`. In-game check:
+  fresh chunks at stacked viaducts, sub-river/stacked tunnels, culverts,
+  and `building_passage` streets with `/terracheck`.
+- 2026-11-28 NW(46) IN-GAME LAYER RESEARCH (`newworld46.zip`, 32 `.mca`
+  regions across 5 test sites):
+  PROVEN WORKING IN-GAME:
+  (1) Parade Ground Hyderabad: stacked road flyover (`Y=608..610`) +
+      Metro Line 3 (`Y=617..619`) + high metro viaduct (`Y=637..639`),
+      272 multi-deck columns, clean headroom, no pier punch-through;
+  (2) Bank Station London: up to 4 stacked underground bores in one
+      column (`Y=67..68`, `55..56`, `48..50`, `42..44`) separated by
+      solid rock, twin Central Line bores open, street intact at `Y=77`;
+  (3) Blackwall Tunnel London: motorway tunnel (`Y=45..50`) with road
+      markings + lights running underneath unbroken River Thames water
+      (`Y=59..66`) and 7 blocks of solid riverbed;
+  (4) Oxford Gladstone Link (`location=underground`): 100% hidden below
+      clean Radcliffe Square lawn (`Y=126..127`), Mehan Tunnel carved at
+      `Y=110..113`.
+  4 REAL BUGS FOUND IN NW(46) BLOCK DATA:
+  (B1) Fleet St `tunnel=building_passage`: `carveBuildingPassage` skips
+       `isBridgeDeckBlock(bs)`, which includes `POLISHED_ANDESITE`,
+       `OAK_PLANKS`, `SMOOTH_STONE`, `STONE_BRICKS` — blocking building
+       walls/corners at Peterborough Ct (`475189353`) & Cheshire Ct
+       (`24810507`) + narrow `1.0m` diagonal footway steps;
+  (B2) Bank Junction surface clutter: `way 256573106` (`building=yes,
+       tunnel=yes, indoor=corridor, level=-0.8`) + 22 basement walls
+       (`barrier=wall, indoor=yes, level=-1`) spawned on street because
+       `isUndergroundBuilding` ignored `building=yes+tunnel=yes` /
+       negative `level` and `WALL`/`BARRIER` ignored `underground`;
+  (B3) Blackwall steep bank slope: 3 slices (`bz=-5407952,-5407959,
+       -5407964`) drop `tBotY` by 2 blocks in 1 horizontal step,
+       pinching player headroom to 1 block;
+  (B4) Oxford Radcliffe Camera ground floor turned to grass: `placePark`
+       calls `hasBuildingAbove`, which rejects `isBridgeDeckBlock`
+       (`SMOOTH_STONE` floor slab) and sees hollow interior air above.
+  Record: `NEWWORLD46_LAYER_RESEARCH.md`.
+- 2026-11-28 PHASE 1 TUNNELS, SUBWAYS, `Key:level` & 10 3D SHAPES
+  IMPLEMENTED + BUILT (`TUNNEL_SYSTEM_SOLVED.md`):
+  Added full OSM `Key:level` support (integers, decimals `level=-0.8`,
+  lists `level=-1;0`, hyphen ranges `level=-2-32`), `StructureType.CANAL_TUNNEL`,
+  `TunnelShape` enum (10 3D shapes in `TunnelGeometry.java`: `ARCHED_ROAD`,
+  `BOX_UNDERPASS`, `UNDERWATER_TUBE`, `SUBWAY_TUBE`, `RAIL_HORSESHOE`,
+  `PEDESTRIAN_SUBWAY`, `SUBWAY_STAIRS`, `CANAL_TUNNEL`, `AVALANCHE_GALLERY`,
+  `BUILDING_PASSAGE`), pure-DEM + 1-Lipschitz riverbed ceiling, mountain
+  straight-bore (`min(localSurfY, chordY + 10)`), dry-land portal ramps,
+  real-bridge-only guard in `carveBuildingPassage`, and indoor floor
+  protection. Built `terraplusplus-2.0.0-alpha.jar` + passed
+  `tools/TestTunnelAndSubwaySystem.java` (`52/52` against live MC 1.20.1
+  `BlockState`s).
+- 2026-11-28 NW(47) IN-GAME TUNNEL & SHAPE RESEARCH (`newworld47.zip`,
+  53 non-empty `.mca` regions across all 9 test sites — record:
+  `NEWWORLD47_TUNNEL_RESEARCH.md`):
+  PROVEN WORKING IN-GAME:
+  (1) Bank Station: ghost ticket hall `way 256573106` (`level=-0.8`) and
+      22 basement walls 100% gone from street; `SUBWAY_STAIRS`,
+      `PEDESTRIAN_SUBWAY`, and stacked `SUBWAY_TUBE`s verified;
+  (2) Fleet Street Courts: `BUILDING_PASSAGE` 4-block archways through
+      `polished_andesite` & `oak_planks` 100% walkable end-to-end (2-block
+      player BFS PASS on Peterborough & Cheshire Courts);
+  (3) Islington Canal Tunnel: 400m+ continuous `CANAL_TUNNEL` (2-block
+      `water` channel + raised `stone_bricks` towpath + `bricks` vault);
+  (4) Gotthard Pass: 1,047 columns of `AVALANCHE_GALLERY` (uphill wall +
+      `smooth_stone` roof slab + open valley colonnade);
+  (5) Ulmbergtunnel Zurich: `ARCHED_ROAD` straight-bore flat at
+      `Y=464..468` while hilltop rises `+15m` (`Y=484..499`);
+  (6) Blackwall, Oxford & Parade Ground: 0 water leaks across 169 chunks
+      at Blackwall (`UNDERWATER_TUBE`), Radcliffe lawn clean, Hyderabad
+      flyover + metro stacked cleanly.
+  3 REMAINING TUNNEL EDGE CASES — `New World (48)` FORENSIC AUDIT (`NEWWORLD48_TUNNEL_RESEARCH.md`):
+  (E1) **PROVEN IN-GAME PASS** — Blackwall north riverbank chunk-border step
+       at `(2786720, -5407953 -> -5407952)`: `NW47`'s `+7` cliff (`49 -> 56`)
+       is now an exact `+1` smooth ramp (`49:black_concrete | 50..53:air` ->
+       `50:black_concrete | 51..54:air`, 3 blocks of walkthrough overlap);
+       2-block player BFS under Thames & up north shore `PASS=True` (`2,289`
+       cells), `0` water leaks, `0` seam jumps across all `603` full chunks;
+  (E2) **PROVEN IN-GAME PASS** — Ulmbergtunnel crossing at
+       `(3263042, -4735034)`: `NW47`'s `471 vs 474` floor collision is 100%
+       gone; lower `layer=-2` highway (`467:yellow_concrete | 468..471:air |
+       472:smooth_stone`) ducks smoothly beneath solid `473:stone` and the
+       intact upper `layer=-1` pedestrian bore (`474:stone_bricks |
+       475..477:air | 478:white_concrete`); 2-block player BFS `PASS=True`
+       on BOTH lower (`1,922` cells, `191m`) and upper (`572` cells, `136m`)
+       bores; `0` squeezed headroom columns across all `866` centerline cols;
+  (E3) FIXED IN CODE (`59/59` MC 1.20.1 `Bootstrap` tests passing; `NW48`
+       saved `3.4s` after `/tpll` at Hampstead `InhabitedTime=68`, while cold
+       Overpass was still downloading and chunks were serving the provisional
+       Overture surface appetizer — surface 100% clean, ~15–20s wait needed
+       if owner wants live Overpass swap at Hampstead).
+  Rebuilt full reobfuscated jar: `/home/user/terraplusplus-2.0.0-alpha.jar`
+  (`SHA-256: f6e265cd6a592e5b7436923141c889ed1d0aa9c7eb6a9cf22c44f51780fda1eb`).
+
+- **Floor-to-Floor Stairs Overhaul + 4-Block Stair Height Spacing (READY FOR IN-GAME TEST):**
+  - Enforced **`TunnelGeometry.STAIR_AIR_CLEARANCE = 4`** (`stepY + 1 .. stepY + 4` = `AIR`, ceiling at `stepY + 5`) across every stair system in Minecraft.
+  - Fixed all 6 stair systems in `OsmLayerRules.java`, `OsmStructureIndex.java`, `TunnelGeometry.java`, and `OsmStructureGenerator.java` (plus `TerraCachePaths.java` standalone tool null guard):
+    1. Subway & underpass entrances (`level=-1;0`, short `3.8m–6m` ways extended to full `1:1` walkable run, exact `localDepth + boreHeightFor(shape)` floor flushness, directional `StairBlock` treads via `worldDirectionFromGeo`).
+    2. Inter-basement stairs (`level=-2;-1`, `level=-0.5;0`) stay underground between exact basement levels instead of shooting up to street `refSurfY`.
+    3. Untagged open-air `highway=steps` sharing an endpoint with any buried tunnel auto-promote to `SUBWAY_STAIRS` (including `conveying=yes` escalators with `POLISHED_ANDESITE_STAIRS` + `SEA_LANTERN`).
+    4. Multi-level indoor stairs & escalators (`indoor=yes, level=1;2` / `0;1`) kept (`indoorUpperLevel = false`) and punch 4-block headroom openings through upper building floors.
+    5. Footbridge `highway=steps` sharing a node with an elevated `BRIDGE` climb smoothly from ground to deck `Y` with handrails + 4-block air clearance; outdoor hillside `highway=steps` place directional `StairBlock` treads on every `+1` terrain step + handrails + 4-block overhead air clearance.
+    6. Multi-storey building interior stairs (`FLOOR_HEIGHT = 5`, `levels >= 2`) upgraded to twin-lane dog-leg switchbacks (`Lane A` even flights / `Lane B` odd flights, `5` directional `StairBlock` steps per floor, solid landings on every floor, zero floor holes, 4-block air clearance).
+  - Live MC 1.20.1 `Bootstrap` suite (`tools/TestTunnelAndSubwaySystem.java`): **`69 / 69` passed (`0` failed)**.
+  - Rebuilt full reobfuscated jar: `/home/user/terraplusplus-2.0.0-alpha.jar`
+    (`SHA-256: 79acb5e68489a502e4c067933acc708597270c6d927c824606268311bae8c3c7`).
+  - **`New World (49)` + `latest.log` Forensic Research (`NEWWORLD49_PHASE_RESEARCH.md`):**
+    Tested at Bank Station, London (`2780805.5, 78.0, -5411239.5`, `154` `full` chunks, `1,570` `StairBlock`s).
+    - **Proven working:** Street-to-concourse `level=-1;0` subway entrances (`81.4%` of `level=-1` `Y=65` reachable from street with zero jumping) and long `1:1` escalators (`569024989` `Y=65->49`).
+    - **6 real defects found in world + log:**
+      1. **Short underground inter-level stairs (`tBot != null && tTop != null`) turn into vertical cliff pits:** `extendTopM` only ran when `tTop == null`, squeezing `8–24` block drops into `2–4m` (`569027669`, `430750602`, `569027667`, `569025005`) -> isolated steps `4–5` blocks apart vertically; `level=-2` is `1.5%` reachable and `level=-4/-5` is `0.0%` reachable.
+      2. **`25 / 61` (`41%`) of `SUBWAY_STAIRS` collapsed to flat `lowOff == highOff` (`0` stairs):** Decimal sub-level chains (`-1.1 .. -1.8`, `-4.4 .. -5.6`) quantized to integer `effectiveTunnelLevel` on landings; `endpointConnectedTunnel` picked shallowest tunnel instead of matching `level=*` (`457321308` `level=-4;-3 -> 28b/28b`); `level=null` escalators (`652398212` `20m`, `652398210` `10m`) flattened; `parseLevelBounds` misparsed `level=-2;-1-5` (`569024924`).
+      3. **`pinnedTight` (`allowStepInBore = true`) blocked escalators & cut train bores:** Flat/short stairs bypassed `isCarvedBore`, placing `STONE_BRICKS` at `dy=2..3` directly over Escalators `#13` & `#6` (`8` blocked treads) and inside the Central Line subway tube (`x=2780810..2780813, z=-5411250`).
+      4. **Building interior stairs sheared on diagonal streets & lost odd flights in narrow/courtyard buildings:** Continuous rotated `(uAlong, dEdgeM)` coordinates along angled walls sheared cardinal `StairBlock`s across lanes/walls (`Building #41`), and `laneB` fell into opposite/courtyard walls (`Building #44/#52` at `x=2780780` missing `Floor 1->2` stairs completely with sealed `Y=87` slab). Needs axis-aligned integer `(bx, bz)` placement verified inside `isInterior`.
+      5. **Underground station chat flood (`85` messages in `22s`):** `StructureTickHandler` (`isAnyPlayerInFootprint` / `warnPlayersInFootprint` / `teleportPlayersToRoof`) missed `if (s.underground) continue;`, so underground `"Bank and Monument Tube Station (building and tunnels)"` spammed `17x` chat lines every `5s` and queued a roof teleport.
+      6. **`12,652` `PLACEMENT_TEST duplicate input` `WARN` lines (`83%` of `latest.log`):** `TerraChunkGenerator.placementDuplicateTest` (`line 2490`) logs per-feature `WARN` spam for `osmId == 0` fallback buildings (`geo:...`).
+    - **ALL 6 `New World (49)` DEFECTS FIXED IN CODE & REBUILT (READY FOR OWNER IN-GAME TEST):**
+      - Fixed across `OsmLayerRules.java`, `TunnelGeometry.java`, `OsmStructureGenerator.java`, `StructureTickHandler.java`, `StructurePlacementQueue.java`, and `TerraChunkGenerator.java`:
+        1. Short/tight underground inter-level stairs & escalators (`tTop != null && verticalDrop >= 4 && usableRun < verticalDrop - 0.35`) build an out-and-back `1:1` U-turn stairwell + lit parallel return gallery (`placeSubwayReturnGalleryColumn`) connecting both corridors with 4-block headroom.
+        2. Fractional `PEDESTRIAN_SUBWAY` `level=*` depths (`-0.5` down to `-6.5`), deep `RAILWAY` `level=-6` (`48b` crown), nearest-offset tunnel endpoint matching, `0.1`-delta & equal-corridor escalator non-zero drop guarantees, and `"-2;-1-5"` list-typo parsing eliminate flat `SUBWAY_STAIRS`.
+        3. Removed `allowStepInBore` (`placeStepBlockNoWater`) and sorted deeper `SUBWAY_STAIRS` first so crossing/flat stairs never drop `STONE_BRICKS` into carved escalator headroom or subway `RAIL` bores.
+        4. Replaced rotated-edge building stairs with cached axis-aligned integer `(bx, bz)` stairwells (`getOrComputeBuildingStairPlan`, `laneW = 2` or `1` compact fallback) verified cell-by-cell inside `s.containsPoint`, `edgeDist >= WALL_THICKNESS_M + 0.12`, and clear of `s.innerRings`.
+        5. `StructureTickHandler` now skips `s.underground` in `isAnyPlayerInFootprint`, `warnPlayersInFootprint`, and `teleportPlayersToRoof`, and deduplicates warnings per `(player, osmId)` across chunks.
+        6. Added `TerraChunkGenerator.deduplicateStructures` before placement, downgraded `placementDuplicateTest` duplicate-input logging to `DEBUG`, and added `StairBlock` + `RAIL` to `isStructureBlock`.
+      - Live MC 1.20.1 `Bootstrap` + 3D player walkability BFS suite (`tools/TestTunnelAndSubwaySystem.java`, including `S8..S12`): **`74 / 74` passed (`0` failed)**.
+      - Rebuilt full reobfuscated jar: `/home/user/terraplusplus-2.0.0-alpha.jar`
+        (`SHA-256: db02216c5df27e86f442d4c2ffa4b9ad9a790bcd8bfb5e00ee0fe6478eba84d8`,
+        download: `https://tmpfiles.org/dl/w0AZYKKYri4N/terraplusplus-2.0.0-alpha.jar`).
+  - **`New World (50)` Forensic Research (`NEWWORLD50_PHASE_RESEARCH.md`):**
+    Tested jar `db02216c5df27e86f442d4c2ffa4b9ad9a790bcd8bfb5e00ee0fe6478eba84d8` at Bank Station (`529` full chunks) and Hampstead (`928` full chunks, `89.8s` wait at `/tpll` target).
+    - **Proven improved:** Bank Station 3D walkability rose to `89.0%` (`level=-1`), `57.3%` (`level=-1.5..-2`, up from `1.5%`), and `79.0%` (`level=-2.5..-3`, up from `4.3%`); axis-aligned building interior stair flights have `0` `head_blocked` stairs (`99.3%` internal continuity).
+    - **5 remaining root-cause defects traced to exact Java lines (ready for Phase 3 fix):**
+      1. **Hampstead `5x5`-chunk (`80m`) missing-tunnel hole at `/tpll` (`cx=173519..173523`):** `OsmStructureIndex.fetchTile` (`line 1571`) never calls `ProvisionalServing.notifyTileArrived`; `TerraChunkGenerator.fetchStructuresCachedOnly` (`line 873`) blocks `RefreshEngine` until all 4 `AsyncStructureManager` tiers finish (`VIDA_GIVE_UP_ATTEMPTS=12` = `270s` + unbounded `ohmDone`); and `applyBiomeDecoration` (`lines 4242, 4274`) skips `markServed` when `msftN > 0` while stamping `yr = 2026` even when `retry == true`.
+      2. **Bank Station `Y = -5` subway plunge (`32` buried rails at `2780795, -5411272`):** `findNaturalTunnelDatumY` (`OsmStructureGenerator.java:1115`) scans 45 blocks down through dry Central London dirt/stone into a flooded underground cave aquifer at `Y = 40` and treats `Y = 39` as a surface riverbed.
+      3. **`16x16` chunk-seam guillotine on deep Bank stairs (`level=-4` `7.3%`, `level=-5..-6` `4.7%`):** `AsyncStructureManager.filterStructuresForChunk` (`margin = 0.00025` = `17.3m` E–W) drops `26m`-extended stairways and their far-end `tBot`/`tTop` corridors across chunk borders (`mod16 = 0 / 15`), so adjacent chunks compute conflicting stair plans.
+      4. **Underground stair geometry (`225/844` `up_blocked`):** Diagonal stairs (`59x`) step cardinally into diagonal `smooth_quartz` side walls (`innerHW` too narrow for sawtooth); per-column `refSurfY` on sloped streets (`83x`) adds `+1` ground rise onto `+1` stair rise (`+2` jump); `useReturnGallery` skips `tTop == null && highOff > 0` and `verticalDrop = 2..3`, and `extendBotM` (`26m` cap minus `botExitExtM`) leaves `climbLen < verticalDrop`.
+      5. **3 building defects at Hampstead & Bank:** (a) `placeBuilding` (`lines 1487–1492`) wipes `wallHeight+1..+5` to `AIR` *after* `placeRoof`, deleting every gabled/hipped roof and leaving top-floor stairs open to the sky; (b) per-column `baseY = surfaceY + layerOffset` (`line 1433`) shears floors/windows/stairwells across hilly ground; (c) commercial/station styles place un-openable `IRON_DOOR`s and hardcode all doors `FACING=NORTH` without clearing `1.4m` (`2`-block) walls.
+  - **Phase 3 (`New World (50)` Root-Cause Fixes) Implemented & Verified:**
+    1. **Hampstead Cold-Start Swap & Parkland VIDA Stall Fix (`OsmStructureIndex.java`, `AsyncStructureManager.java`, `TerraChunkGenerator.java`, `StructureTickHandler.java`):**
+       - `OsmStructureIndex.fetchTile` now calls `ProvisionalServing.notifyTileArrived(minLat + TILE_DEG / 2, minLon + TILE_DEG / 2)` on both `api.osm.org` and Overpass single-tile paths.
+       - `AsyncStructureManager` caps OHM retries (`OHM_GIVE_UP_ATTEMPTS = 3`, `2` at `year >= 2020`), counts mapped `PARK`/`FOREST`/`MEADOW`/`GARDEN` + `buildingCount >= 25` in `needsVidaGapFill` (so Hampstead Heath never stalls 270s waiting on VIDA parquet shards), caps Microsoft retries at `2` when `osm.length >= 25`, and widens `filterStructuresForChunk` `margin` from `0.00025` to `0.001` (`OVERLAP_MARGIN`).
+       - `TerraChunkGenerator.applyBiomeDecoration` marks provisional chunks even when `msftN / vidaN > 0` while OSM tiles are still cold, and sets `markCurrentYear = !retry`.
+       - `StructureTickHandler.placeStructuresInChunk` widens `structureMargin` and `m` to `0.001` and deduplicates buried-tunnel column placement to once per `(lx, lz)` column per batch.
+    2. **Cave-Aquifer Datum Crater & Cold DEM Cache Fix (`OsmStructureGenerator.java`):**
+       - `findNaturalTunnelDatumY` counts dry earth/stone ground blocks (`dryGroundBlocks >= 3`) above any water and returns `clampedDem` immediately so underground cave aquifers (`Y = 40` under Bank Station) never masquerade as surface riverbeds (`0` `Y = -5` rail plunges, `0` underground `IRON_BARS`).
+       - `tunnelChordProfile` skips caching when Mapterhorn returns cold `<= -49.5m` sentinels.
+    3. **Chunk-Invariant Deep & Diagonal Underground Stairs (`OsmStructureGenerator.java`):**
+       - Added `resolveSubwayStairPlan` (`SubwayStairPlan` cache + `this.index.getStructuresForChunk` endpoint union) so adjacent `16x16` chunks never disagree on `tBot` / `tTop` / `lowOff` / `highOff`.
+       - Locked fixed endpoint datums `bottomY` and `topY` per stair flight (`0` `+2` slope cliffs on sloped streets), enabled `useReturnGallery` for all `highOff > 0 && actualRise >= 3` tight stairs up to `extendBotM = 48.0m` (and `extendTopM = 40.0m`), and widened diagonal bores (`stairInnerHW = innerHW + 0.90 * diagFactor`) while flattening outer sawtooth wall-pocket cells (`isForwardStepBlockedBySideWall` -> `0` `StairBlock`s facing into `smooth_quartz` walls).
+    4. **Intact Pitched Roofs, Flat Hillside `baseY` + Plinth, & Openable Oriented Doors (`OsmStructureGenerator.java`):**
+       - Cleared overhanging foliage *before* `placeRoof` (never after!) and sealed pitched/gabled/hipped/domed roofs (`placePitchedRoofColumn` with attic ceiling + gable end walls).
+       - Added `getOrComputeBuildingPlanY` (`structureCacheKey` for both OSM and `osmId == 0` Overture/Microsoft buildings) locking uniform `flatGroundY` at front-door street elevation with solid downhill `style.foundation()` plinths and `effectiveLevels = Math.min(levels, wallHeight / FLOOR_HEIGHT)`.
+       - Replaced buttonless `IRON_DOOR`s with openable `DARK_OAK_DOOR`s, widened doorway width (`1.15m` half-width), and oriented `DoorBlock.FACING` inward on outer cardinal walls (`!s.containsPoint(outGeo)`) with clean `AIR` inner/diagonal vestibules.
+    5. **Verification & Rebuilt Jar:**
+       - Live MC 1.20.1 `Bootstrap` + 3D player walkability BFS suite (`tools/TestTunnelAndSubwaySystem.java`, including `S13..S16`): **`78 / 78` passed (`0` failed)**.
+       - Rebuilt full reobfuscated jar: `/home/user/terraplusplus-2.0.0-alpha.jar`
+         (`SHA-256: 31273486464bc4475138b6547a66043ec15febaa8d5e87fdf68e5dd87504ef20`).
+
+### Part 2 — OSM-to-Block Attribution, JSON Tag/Node Mapping, Point Prefabs & `/terraosm` Inspector (2026-11-28)
+- **JSON Tag & Point-Node Block Mapping (`OsmBlockMappingRegistry.java`):**
+  - Auto-creates and reads `<configDir>/terraplusplus-osm-blocks.json` (`tagBlockOverrides` for `road_surface`, `footway_surface`, `building_wall`, `building_roof`, `building_floor`, `building_foundation`, `tunnel_wall` + `nodePrefabs` vertical block stacks for OSM point nodes), supporting full block-state property syntax (`namespace:block[prop=val]`) and live runtime reload (`/terraosm reload`).
+- **Per-Block OSM Attribution Ledger (`OsmBlockAttributionIndex.java`):**
+  - Compact per-chunk palette binary region store under `<world>/data/terra_osm_attribution/regions/r.<rx>.<rz>.bin` (`MAGIC = 0x54504F41`), tracking every OSM-placed block across both initial chunk generation (`OsmStructureGenerator.generateStructuresFromList`) and async refill (`StructureTickHandler`), including `osmElementType` (`way`/`node`/`relation`), `osmId`, `vertexNodeId`, `placedStateId` (detecting player modifications), and raw OSM tags.
+- **OSM Node Geometry, Mapped Building Entrances & Point-Node Prefabs (`OsmStructureIndex.java`, `OsmStructureGenerator.java`):**
+  - Overpass queries and `parseElement` now preserve real vertex `nodeId`s on `OsmNode`, `rawTags`, `osmElementType`, `StructureType.NODE_FEATURE` (`traffic_signals`, `bench`, `waste_basket`, `drinking_water`/`fountain`, `bollard`, `buffer_stop`, `switch`, `subway_entrance`, plus custom JSON rules) placed as crisp `1x1` stacks, and bind `entrance=*` / `door=*` point nodes onto buildings (`entranceNodes`) so building doors open at real mapped entrances.
+- **In-Game Inspection, Sign Labelling & Surgical Feature Removal (`TerraOsmCommand.java`, `TerraPlusPlus.java`):**
+  - Added `/terraosm` (`/terraosm [look]`, `/terraosm inspect` right-click wand toggle, `/terraosm at <x> <y> <z>`, `/terraosm sign`, `/terraosm remove <osmId> [radiusChunks]` preserving player-modified blocks, and `/terraosm reload`) with clickable `openstreetmap.org` links.
+- **Verification & Rebuilt Distributable Jar:**
+  - `tools/TestTunnelAndSubwaySystem.java` (`S1..S20`): **`83 / 83` assertions passed (`0` failed)**.
+  - Rebuilt SRG-reobfuscated JarJar: `/home/user/terraplusplus-2.0.0-alpha.jar` (`19M`, `SHA-256: 34ec8da1c031119cd0c8532f32a4930165677e67594e390716eaa3175af3a84d`).
 
 ## Biome handoff reimplementation on GitHub base `da17918`
 

@@ -460,7 +460,8 @@ public class StructureTickHandler {
             try {
                 int from = Math.min(entry.nextStructureIndex, entry.structures.size());
                 int to = Math.min(entry.structures.size(), from + MAX_STRUCTURES_PER_BATCH);
-                List<OsmStructureIndex.OsmStructure> batch = entry.structures.subList(from, to);
+                List<OsmStructureIndex.OsmStructure> batch =
+                    TerraChunkGenerator.deduplicateStructures(entry.structures.subList(from, to));
                 int placed = placeStructuresInChunk(chunk, entry, level, batch);
                 // Covers the normal async placement queue as well as the
                 // historical refresh path. Log only after successful placement.
@@ -696,6 +697,7 @@ public class StructureTickHandler {
                     && s.type != OsmStructureIndex
                         .StructureType.BUILDING_PART)
                     continue;
+                if (s.underground) continue;
                 if (!s.isArea || s.nodes.length < 3)
                     continue;
                 if (s.containsPoint(pLat, pLon))
@@ -708,6 +710,9 @@ public class StructureTickHandler {
     // ══════════════════════════════════════════════════════════
     // PLAYER WARNINGS
     // ══════════════════════════════════════════════════════════
+
+    private static final java.util.concurrent.ConcurrentHashMap<String, Integer>
+        lastPlayerStructureWarnTick = new java.util.concurrent.ConcurrentHashMap<>();
 
     private static void warnPlayersInFootprint(
             ServerLevel level,
@@ -741,10 +746,20 @@ public class StructureTickHandler {
                     && s.type != OsmStructureIndex
                         .StructureType.BUILDING_PART)
                     continue;
+                if (s.underground) continue;
                 if (!s.isArea || s.nodes.length < 3)
                     continue;
                 if (!s.containsPoint(pLat, pLon))
                     continue;
+                String dedupKey = p.getUUID() + ":" + s.osmId;
+                Integer prevTick = lastPlayerStructureWarnTick.get(dedupKey);
+                if (prevTick != null && (tickCounter - prevTick) < 80) {
+                    break;
+                }
+                if (lastPlayerStructureWarnTick.size() > 1024) {
+                    lastPlayerStructureWarnTick.clear();
+                }
+                lastPlayerStructureWarnTick.put(dedupKey, tickCounter);
                 GraceEntry ge = gracePeriodMap.get(
                     chunkKey(
                         entry.chunkX, entry.chunkZ));
@@ -810,6 +825,7 @@ public class StructureTickHandler {
                     && s.type != OsmStructureIndex
                         .StructureType.BUILDING_PART)
                     continue;
+                if (s.underground) continue;
                 if (!s.isArea || s.nodes.length < 3)
                     continue;
                 if (!s.containsPoint(pLat, pLon))
@@ -1020,8 +1036,9 @@ public class StructureTickHandler {
 
         // Defensive second-stage filter. AsyncStructureManager filters before
         // enqueue, but entries may also arrive from deferred/legacy paths.
-        // Avoid 256 × thousands of needless point-vs-structure checks.
-        final double structureMargin = 0.0005;
+        // Match OVERLAP_MARGIN = 0.001 so extended underground escalators/stairs
+        // (up to 44m) never clip at 16x16 chunk seams.
+        final double structureMargin = 0.001;
         List<OsmStructureIndex.OsmStructure> localStructures = new ArrayList<>();
         for (OsmStructureIndex.OsmStructure structure : batch) {
             if (structure.maxLat < minLat - structureMargin
@@ -1032,57 +1049,72 @@ public class StructureTickHandler {
             localStructures.add(structure);
         }
         if (localStructures.isEmpty()) return 0;
+        structureGen.sortStructuresForPlacement(localStructures);
 
-        int cellCount = 0;
-        for (int lx = 0; lx < 16; lx++) {
-            for (int lz = 0; lz < 16; lz++) {
-                if (!valid[lx][lz]) continue;
-                double lat = geoLat[lx][lz];
-                double lon = geoLon[lx][lz];
-                int sy = surfaceYs[lx][lz];
+        structureGen.beginAttributionCapture();
+        try {
+            int cellCount = 0;
+            for (int lx = 0; lx < 16; lx++) {
+                for (int lz = 0; lz < 16; lz++) {
+                    if (!valid[lx][lz]) continue;
+                    double lat = geoLat[lx][lz];
+                    double lon = geoLon[lx][lz];
+                    int sy = surfaceYs[lx][lz];
+                    boolean buriedColumnDone = false;
 
-                for (OsmStructureIndex.OsmStructure s
-                        : localStructures) {
-                    if (!isEnabled(s.type, config))
-                        continue;
-                    if (config.timeEnabled
-                            && !s.isVisibleAt(
-                            TerraTimeManager
-                                .getCurrentYear()))
-                        continue;
-                    double m = 0.0005;
-                    if (lat < s.minLat-m
-                        || lat > s.maxLat+m
-                        || lon < s.minLon-m
-                        || lon > s.maxLon+m)
-                        continue;
-                    BlockState before =
-                        chunk.getBlockState(
-                            pos.set(cx+lx, sy, cz+lz));
-                    structureGen.placeSingleBlock(
-                        chunk, pos, cx+lx, cz+lz, sy,
-                        s, lat, lon, entry.structures);
-                    BlockState after =
-                        chunk.getBlockState(
-                            pos.set(cx+lx, sy, cz+lz));
-                    if (before != after) blocksPlaced++;
-                }
+                    for (OsmStructureIndex.OsmStructure s
+                            : localStructures) {
+                        if (!isEnabled(s.type, config))
+                            continue;
+                        if (config.timeEnabled
+                                && !s.isVisibleAt(
+                                TerraTimeManager
+                                    .getCurrentYear()))
+                            continue;
+                        double m = 0.001;
+                        if (lat < s.minLat-m
+                            || lat > s.maxLat+m
+                            || lon < s.minLon-m
+                            || lon > s.maxLon+m)
+                            continue;
+                        boolean isBuried = s.tunnel || s.underground;
+                        if (isBuried) {
+                            if (buriedColumnDone) continue;
+                            buriedColumnDone = true;
+                        }
+                        BlockState before =
+                            chunk.getBlockState(
+                                pos.set(cx+lx, sy, cz+lz));
+                        structureGen.placeSingleBlock(
+                            chunk, pos, cx+lx, cz+lz, sy,
+                            s, lat, lon, localStructures);
+                        BlockState after =
+                            chunk.getBlockState(
+                                pos.set(cx+lx, sy, cz+lz));
+                        if (before != after) blocksPlaced++;
+                    }
 
-                cellCount++;
-                if (cellCount % 64 == 0) {
-                    if (!isChunkStillValid(
-                            level, chunk)) {
-                        LOGGER.debug(
-                            "Chunk [{},{}] invalid "
-                            +"mid-place ({} blocks)",
-                            entry.chunkX, entry.chunkZ,
-                            blocksPlaced);
-                        return blocksPlaced;
+                    cellCount++;
+                    if (cellCount % 64 == 0) {
+                        if (!isChunkStillValid(
+                                level, chunk)) {
+                            LOGGER.debug(
+                                "Chunk [{},{}] invalid "
+                                +"mid-place ({} blocks)",
+                                entry.chunkX, entry.chunkZ,
+                                blocksPlaced);
+                            return blocksPlaced;
+                        }
                     }
                 }
             }
+            if (isChunkStillValid(level, chunk)) {
+                structureGen.enforceChunkInvariants(chunk, pos, cx, cz, surfaceYs, valid);
+            }
+            return blocksPlaced;
+        } finally {
+            structureGen.commitAttributionCapture(level, chunk.getPos(), false);
         }
-        return blocksPlaced;
     }
 
     private static boolean isEnabled(
@@ -1115,7 +1147,8 @@ public class StructureTickHandler {
                  RUNWAY, APRON -> cfg.landuse;
             case BIOME_AREA   -> false; // Terrain-only metadata, not a structure.
             case STREET_LAMP,
-                 PYLON        -> cfg.streetLights;
+                 PYLON,
+                 NODE_FEATURE -> cfg.streetLights;
         };
     }
 

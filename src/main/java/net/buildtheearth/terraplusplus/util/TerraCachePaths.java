@@ -49,12 +49,14 @@ public final class TerraCachePaths {
                     .GAMEDIR.get();
                 via = "FMLPaths.GAMEDIR";
             } catch (Throwable t) {
-                // Dedicated tools / tests without FML on the
-                // classpath: keep the old behaviour.
-                base = Paths.get(System.getProperty(
-                    "user.dir", "."));
+                base = null;
                 via = "user.dir (FML unavailable: "
                     + t.getClass().getSimpleName() + ")";
+            }
+            if (base == null) {
+                base = Paths.get(System.getProperty(
+                    "user.dir", "."));
+                via = "user.dir (FMLPaths.GAMEDIR null)";
             }
             root = base.resolve("terra_cache")
                 .toAbsolutePath().normalize();

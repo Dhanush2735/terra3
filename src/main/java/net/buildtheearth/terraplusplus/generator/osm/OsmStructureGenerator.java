@@ -14,9 +14,12 @@ import net.buildtheearth.terraplusplus.config.TerraWorldConfig;
 import net.buildtheearth.terraplusplus.generator.TerraDensityFunctions;
 import net.buildtheearth.terraplusplus.generator.historical.GeneratedBlockOwnershipIndex;
 import net.buildtheearth.terraplusplus.generator.osm.OsmStructureIndex.BridgeStructure;
+import net.buildtheearth.terraplusplus.generator.osm.OsmStructureIndex.TunnelShape;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.StairBlock;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.ChunkAccess;
 import net.minecraft.world.level.chunk.LevelChunk;
@@ -26,7 +29,10 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 import java.util.ArrayList;
+import java.util.BitSet;
+import java.util.Comparator;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -46,6 +52,10 @@ public class OsmStructureGenerator {
     // deliberately has no ownership side effects.
     private final ThreadLocal<List<GeneratedBlockOwnershipIndex.OwnedBlock>> ownershipCapture =
         new ThreadLocal<>();
+    private final ThreadLocal<OsmStructureIndex.OsmStructure> activeStructure =
+        new ThreadLocal<>();
+    private final ThreadLocal<List<OsmBlockAttributionIndex.PendingWrite>> attributionCapture =
+        new ThreadLocal<>();
 
     public void beginOwnershipCapture() {
         ownershipCapture.set(new ArrayList<>());
@@ -57,23 +67,82 @@ public class OsmStructureGenerator {
         return result == null ? List.of() : result;
     }
 
+    public void beginAttributionCapture() {
+        attributionCapture.set(new ArrayList<>(512));
+    }
+
+    public void commitAttributionCapture(
+            net.minecraft.world.level.LevelAccessor level,
+            net.minecraft.world.level.ChunkPos chunkPos,
+            boolean replaceExistingChunk) {
+        List<OsmBlockAttributionIndex.PendingWrite> writes = attributionCapture.get();
+        attributionCapture.remove();
+        activeStructure.remove();
+        if (writes != null && !writes.isEmpty() && chunkPos != null) {
+            net.minecraft.server.level.ServerLevel sl =
+                (level instanceof net.minecraft.server.level.ServerLevel s) ? s : null;
+            OsmBlockAttributionIndex.commitChunkWrites(sl, chunkPos, writes, replaceExistingChunk);
+        }
+    }
+
+    private long nearestVertexNodeId(OsmStructureIndex.OsmStructure s, int bx, int bz) {
+        if (s == null || s.nodes == null || s.nodes.length == 0) return 0L;
+        if ("node".equals(s.osmElementType)) {
+            return s.nodes[0].nodeId != 0L ? s.nodes[0].nodeId : s.osmId;
+        }
+        if (tdf == null) return 0L;
+        double[] geo = tdf.toGeo(bx, bz);
+        if (geo == null || !Double.isFinite(geo[0]) || !Double.isFinite(geo[1])) return 0L;
+        double lat = geo[1], lon = geo[0];
+        double cos = Math.cos(Math.toRadians(lat));
+        long bestId = 0L;
+        double bestD2 = 1.69; // <= 1.3m from an OSM vertex node
+        for (OsmStructureIndex.OsmNode n : s.nodes) {
+            if (n.nodeId == 0L) continue;
+            double dLat = (lat - n.lat) * 111320.0;
+            double dLon = (lon - n.lon) * 111320.0 * cos;
+            double d2 = dLat * dLat + dLon * dLon;
+            if (d2 <= bestD2) {
+                bestD2 = d2;
+                bestId = n.nodeId;
+            }
+        }
+        return bestId;
+    }
+
     private void setOwned(ChunkAccess chunk, BlockPos pos, BlockState state, boolean moved) {
         chunk.setBlockState(pos, state, moved);
+        int stateId = Block.getId(state);
         List<GeneratedBlockOwnershipIndex.OwnedBlock> captured = ownershipCapture.get();
-        if (captured != null)
-            captured.add(new GeneratedBlockOwnershipIndex.OwnedBlock(
-                pos.asLong(), Block.getId(state)));
+        if (captured != null) {
+            captured.add(new GeneratedBlockOwnershipIndex.OwnedBlock(pos.asLong(), stateId));
+        }
+        List<OsmBlockAttributionIndex.PendingWrite> attr = attributionCapture.get();
+        if (attr != null) {
+            OsmStructureIndex.OsmStructure cur = activeStructure.get();
+            boolean air = state.isAir();
+            if (cur != null || air) {
+                long vNode = (cur != null && !air)
+                    ? nearestVertexNodeId(cur, pos.getX(), pos.getZ()) : 0L;
+                attr.add(new OsmBlockAttributionIndex.PendingWrite(
+                    OsmBlockAttributionIndex.packLocalPos(pos.getX(), pos.getY(), pos.getZ()),
+                    OsmBlockAttributionIndex.stateIdOf(state),
+                    air,
+                    cur,
+                    vNode));
+            }
+        }
     }
 
     private static final int FLOOR_HEIGHT = 5;
+    // DIAGNOSTIC: ids of level=0 footways already logged (see placeRoadNearest).
+    private static final java.util.Set<Long> LEVEL0_DIAG_LOGGED =
+        java.util.concurrent.ConcurrentHashMap.newKeySet();
     private static final double WALL_THICKNESS_M = 1.2;
     private static final double CORNER_PILLAR_M = 0.8;
     private static final double WINDOW_SPACING_M = 3.5;
     private static final int BRIDGE_HEIGHT = 8;
     private static final int MIN_PILLAR_HEIGHT = 3;
-    private static final int TUNNEL_DEPTH = 8;
-    private static final int TUNNEL_HEIGHT = 4;
-    private static final int TUNNEL_HALF_WIDTH = 3;
     private static final int MIN_LEVELS_FOR_STAIRS = 2;
 
     private static final double
@@ -232,19 +301,6 @@ public class OsmStructureGenerator {
         BRIDGE_PONTOON =
             Blocks.OAK_SLAB.defaultBlockState();
 
-    // ── TUNNEL BLOCK STATES ───────────────────────────────────
-    private static final BlockState
-        TUNNEL_WALL =
-            Blocks.STONE_BRICKS.defaultBlockState(),
-        TUNNEL_CEILING =
-            Blocks.SMOOTH_STONE.defaultBlockState(),
-        TUNNEL_FLOOR =
-            Blocks.SMOOTH_STONE.defaultBlockState(),
-        TUNNEL_SUPPORT =
-            Blocks.POLISHED_ANDESITE.defaultBlockState(),
-        TUNNEL_LIGHT =
-            Blocks.SEA_LANTERN.defaultBlockState();
-
     // ── MISC BLOCK STATES ─────────────────────────────────────
     private static final BlockState
         AIR = Blocks.AIR.defaultBlockState(),
@@ -325,15 +381,17 @@ public class OsmStructureGenerator {
                     .DoorBlock.HALF,
                 net.minecraft.world.level.block.state
                     .properties.DoubleBlockHalf.UPPER),
+        // Commercial/station/civic doors use DARK_OAK_DOOR instead of IRON_DOOR
+        // so players can open them by hand without redstone buttons/plates.
         IRON_DOOR_L =
-            Blocks.IRON_DOOR.defaultBlockState()
+            Blocks.DARK_OAK_DOOR.defaultBlockState()
             .setValue(
                 net.minecraft.world.level.block
                     .DoorBlock.HALF,
                 net.minecraft.world.level.block.state
                     .properties.DoubleBlockHalf.LOWER),
         IRON_DOOR_U =
-            Blocks.IRON_DOOR.defaultBlockState()
+            Blocks.DARK_OAK_DOOR.defaultBlockState()
             .setValue(
                 net.minecraft.world.level.block
                     .DoorBlock.HALF,
@@ -370,7 +428,7 @@ public class OsmStructureGenerator {
             RoofType roofType){}
 
     private enum RoofType{
-        FLAT,GABLED,HIPPED,PYRAMIDAL,DOME,ONION,MANSARD}
+        FLAT,GABLED,HIPPED,PYRAMIDAL,DOME,ONION,MANSARD,SKILLION}
 
     public OsmStructureGenerator(
             OsmStructureIndex index,
@@ -454,9 +512,11 @@ public class OsmStructureGenerator {
         if(sf!=null)return switch(sf.toLowerCase()){
             case "asphalt"->ROAD_ASPHALT;
             case "concrete"->ROAD_CONCRETE;
+            case "bricks","brick","brick_weave"->Blocks.BRICKS.defaultBlockState();
+            case "cobblestone","unhewn_cobblestone"->COBBLESTONE;
             case "paving_stones","sett"->ROAD_SMOOTH;
-            case "gravel","fine_gravel"->ROAD_GRAVEL;
-            case "dirt","earth","ground"->ROAD_DIRT;
+            case "gravel","fine_gravel","compacted"->ROAD_GRAVEL;
+            case "dirt","earth","ground","unpaved"->ROAD_DIRT;
             case "sand"->ROAD_SAND;
             default->ROAD_CONCRETE;
         };
@@ -481,11 +541,20 @@ public class OsmStructureGenerator {
     // instant road placement via level.setBlock.
     public static BlockState getRoadBlockFor(
             OsmStructureIndex.OsmStructure s){
+        if (s.rawTags != null && !s.rawTags.isEmpty()) {
+            String role = (s.type == OsmStructureIndex.StructureType.FOOTWAY
+                    || s.type == OsmStructureIndex.StructureType.CYCLEWAY)
+                ? OsmBlockMappingRegistry.ROLE_FOOTWAY_SURFACE
+                : OsmBlockMappingRegistry.ROLE_ROAD_SURFACE;
+            BlockState ov = OsmBlockMappingRegistry.resolveTagOverride(role, s.rawTags);
+            if (ov != null) return ov;
+        }
         return switch(s.type){
             case FOOTWAY->
                 s.surface!=null
                 ?switch(s.surface.toLowerCase()){
                     case "asphalt"->ROAD_SMOOTH;
+                    case "bricks","brick"->Blocks.BRICKS.defaultBlockState();
                     case "paving_stones"->STONE_BRICK;
                     case "gravel"->ROAD_GRAVEL;
                     default->ROAD_DIRT;
@@ -593,7 +662,9 @@ public class OsmStructureGenerator {
                 if(d<bestD){bestD=d;best=b;}
             }
             if(best!=null){
-                int snapped=best.layer*BRIDGE_HEIGHT;
+                int snapped=OsmLayerRules
+                    .effectiveBridgeLayer(best.layer)
+                    *BRIDGE_HEIGHT;
                 if(alignLogged.add(s.osmId))
                     LOGGER.info("STATION ALIGN: building {} "
                         +"(layer={}) snapped to rail viaduct {} "
@@ -618,12 +689,15 @@ public class OsmStructureGenerator {
             OsmStructureIndex.OsmStructure bridge,
             List<OsmStructureIndex.OsmStructure>
             allBridges){
-        if(bridge.layer<=1)return dfn;
+        int bLayer=OsmLayerRules
+            .effectiveBridgeLayer(bridge.layer);
+        if(bLayer<=1)return dfn;
         for(OsmStructureIndex.OsmStructure other:
                 allBridges){
             if(other.osmId==bridge.osmId)continue;
-            if(other.layer>=bridge.layer)continue;
-            if(other.layer<=0)continue;
+            int oLayer=OsmLayerRules
+                .effectiveBridgeLayer(other.layer);
+            if(oLayer>=bLayer)continue;
             OsmStructureIndex.OsmNode bStart=
                 bridge.startNode();
             OsmStructureIndex.OsmNode bEnd=
@@ -711,6 +785,17 @@ public boolean generateStructuresFromList(
         ChunkAccess chunk,
         List<OsmStructureIndex.OsmStructure>
         structures){
+    net.minecraft.world.level.LevelAccessor lvl=
+        chunk instanceof LevelChunk lc
+            ?lc.getLevel():null;
+    return generateStructuresFromList(
+        lvl,chunk,structures);}
+
+public boolean generateStructuresFromList(
+        net.minecraft.world.level.LevelAccessor level,
+        ChunkAccess chunk,
+        List<OsmStructureIndex.OsmStructure>
+        structures){
     if(structures==null||structures.isEmpty())
         return true;
     LOGGER.info(
@@ -735,22 +820,42 @@ public boolean generateStructuresFromList(
         roads=new ArrayList<>(),
         bridges=new ArrayList<>(),
         railways=new ArrayList<>(),
+        surfaceWays=new ArrayList<>(),
+        stepWays=new ArrayList<>(),
         fullBuildings=new ArrayList<>(),
         buildingParts=new ArrayList<>(),
+        aboveGroundBuildings=new ArrayList<>(),
         piers=new ArrayList<>();
 
     for(OsmStructureIndex.OsmStructure s:structures)
         switch(s.type){
-            case ROAD,FOOTWAY,CYCLEWAY->
+            case ROAD,FOOTWAY,CYCLEWAY->{
+                if(s.indoorUpperLevel)break;
                 roads.add(s);
-            case BRIDGE->bridges.add(s);
-            case RAILWAY->railways.add(s);
-            case BUILDING->fullBuildings.add(s);
-            case BUILDING_PART->
+                surfaceWays.add(s);
+                if(isStepsWay(s))stepWays.add(s);}
+            case BRIDGE->{
+                bridges.add(s);
+                surfaceWays.add(s);}
+            case RAILWAY->{
+                if(s.indoorUpperLevel)break;
+                railways.add(s);
+                surfaceWays.add(s);}
+            case BUILDING->{
+                fullBuildings.add(s);
+                aboveGroundBuildings.add(s);}
+            case BUILDING_PART->{
                 buildingParts.add(s);
+                aboveGroundBuildings.add(s);}
             case PIER->piers.add(s);
             default->{}
         }
+
+    List<DoorPorch> doorPorches=new ArrayList<>();
+    activeChunkBuildings.set(aboveGroundBuildings);
+    activeChunkRailways.set(railways);
+    activeChunkDoorPorches.set(doorPorches);
+    try{
 
     double[][] geoLat=new double[16][16];
     double[][] geoLon=new double[16][16];
@@ -785,9 +890,6 @@ public boolean generateStructuresFromList(
     // that was not historically drained. Buildings, roads
     // and landuse must not pave the riverbed — but BRIDGES
     // and PIERS exist specifically to occupy those columns.
-    // Previously this flag wiped validCell before the
-    // bridge loop, so every over-water span (Durgam Cheruvu,
-    // Musi crossings, harbour piers) never generated.
     boolean[][] waterCell=new boolean[16][16];
     for(int lx=0;lx<16;lx++)
         for(int lz=0;lz<16;lz++){
@@ -807,29 +909,32 @@ public boolean generateStructuresFromList(
         }
 
     // ── BRIDGES + PIERS (allowed on water) ────────────────
+    beginAttributionCapture();
     if(config.bridges){
         if(!isChunkValid(chunk))return false;
         for(int lx=0;lx<16;lx++)
             for(int lz=0;lz<16;lz++){
                 if(!validCell[lx][lz])continue;
                 for(OsmStructureIndex.OsmStructure
-                        s:bridges)
+                        s:bridges){
+                    activeStructure.set(s);
                     placeBridge(chunk,pos,
                         cx+lx,cz+lz,
                         bridgeYs[lx][lz],s,
                         geoLat[lx][lz],
                         geoLon[lx][lz],
-                        roads,railways,bridges);
+                        roads,railways,bridges);}
                 for(OsmStructureIndex.OsmStructure
-                        s:piers)
+                        s:piers){
+                    activeStructure.set(s);
                     placePier(chunk,pos,
                         cx+lx,cz+lz,
                         solidYs[lx][lz],
                         bridgeYs[lx][lz],s,
                         geoLat[lx][lz],
-                        geoLon[lx][lz]);}}
+                        geoLon[lx][lz]);}}}
 
-    // Ground structures skip water; elevated ones already ran.
+    // Ground structures skip water columns.
     for(int lx=0;lx<16;lx++)
         for(int lz=0;lz<16;lz++)
             if(waterCell[lx][lz])
@@ -850,23 +955,37 @@ public boolean generateStructuresFromList(
                 boolean hasParts=
                     buildingParts.stream()
                     .anyMatch(p->p.containsPoint(
-                        geoLat[flx][flz],
-                        geoLon[flx][flz]));
+                            geoLat[flx][flz],
+                            geoLon[flx][flz]));
                 for(OsmStructureIndex.OsmStructure
                         s:fullBuildings){
                     if(underBridge
                             &&!isTransportationBuilding(s))
                         continue;
-                    if(!hasParts)
+                    if(!hasParts){
+                        activeStructure.set(s);
                         placeBuilding(chunk,pos,
                             cx+lx,cz+lz,
                             solidYs[lx][lz],s,
                             geoLat[lx][lz],
                             geoLon[lx][lz],roads,
-                            bridges);}}}
+                            bridges);}}}}
 
     if(config.buildings){
         if(!isChunkValid(chunk))return false;
+        buildingParts.sort((a,b)->{
+            int cMin=Integer.compare(
+                a.minHeightBlocks(),
+                b.minHeightBlocks());
+            if(cMin!=0)return cMin;
+            int aTop=resolveWallHeight(a)
+                +a.roofHeightBlocks();
+            int bTop=resolveWallHeight(b)
+                +b.roofHeightBlocks();
+            int cTop=Integer.compare(aTop,bTop);
+            if(cTop!=0)return cTop;
+            return Long.compare(a.osmId,b.osmId);
+        });
         for(int lx=0;lx<16;lx++)
             for(int lz=0;lz<16;lz++){
                 if(!validCell[lx][lz])continue;
@@ -874,19 +993,28 @@ public boolean generateStructuresFromList(
                     isUnderBridgeZone(
                         geoLat[lx][lz],
                         geoLon[lx][lz],bridges);
+                final double cellLat=geoLat[lx][lz];
+                final double cellLon=geoLon[lx][lz];
+                boolean hasGroundPartOrHull=
+                    buildingParts.stream()
+                        .anyMatch(p->p.minHeightBlocks()==0
+                            &&p.containsPoint(cellLat,cellLon))
+                    ||fullBuildings.stream()
+                        .anyMatch(fb->fb.containsPoint(cellLat,cellLon));
                 for(OsmStructureIndex.OsmStructure
                         s:buildingParts){
                     if(underBridge
                             &&!isTransportationBuilding(s))
                         continue;
+                    activeStructure.set(s);
                     placeBuildingPart(chunk,pos,
                         cx+lx,cz+lz,
                         solidYs[lx][lz],s,
-                        geoLat[lx][lz],
-                        geoLon[lx][lz],roads,
-                        bridges);}}}
+                        cellLat,cellLon,roads,
+                        bridges,
+                        hasGroundPartOrHull);}}}
 
-    // ── ROADS ─────────────────────────────────────────────
+    // ── ROADS & SURFACE/ELEVATED STAIRS ───────────────────
     if(config.roads){
         if(!isChunkValid(chunk))return false;
         for(int lx=0;lx<16;lx++)
@@ -896,7 +1024,25 @@ public boolean generateStructuresFromList(
                     cx+lx,cz+lz,
                     solidYs[lx][lz],roads,bridges,
                     geoLat[lx][lz],
-                    geoLon[lx][lz]);}}
+                    geoLon[lx][lz]);}
+        if(!stepWays.isEmpty()){
+            for(int lx=0;lx<16;lx++)
+                for(int lz=0;lz<16;lz++){
+                    if(!validCell[lx][lz])continue;
+                    for(OsmStructureIndex.OsmStructure
+                            st:stepWays){
+                        activeStructure.set(st);
+                        placeSurfaceSteps(chunk,pos,
+                            cx+lx,cz+lz,lx,lz,
+                            solidYs,st,bridges,
+                            surfaceWays,
+                            geoLat[lx][lz],
+                            geoLon[lx][lz]);}}}}
+
+    // Carve recessed doorway steps for steep uphill cliffside doors (e.g. Russian Hill SF)
+    // AFTER roads/sidewalks run so uphill pavement never seals a door shut!
+    if(!doorPorches.isEmpty()){
+        carveBuriedDoorPorches(chunk,pos,cx,cz,doorPorches);}
 
     // ── RAILWAYS ──────────────────────────────────────────
     if(config.railways){
@@ -905,14 +1051,43 @@ public boolean generateStructuresFromList(
             for(int lz=0;lz<16;lz++){
                 if(!validCell[lx][lz])continue;
                 for(OsmStructureIndex.OsmStructure
-                        s:railways)
+                        s:railways){
+                    activeStructure.set(s);
                     placeRailway(chunk,pos,
                         cx+lx,cz+lz,
                         solidYs[lx][lz],s,bridges,
+                        surfaceWays,
+                        waterCell[lx][lz],
                         geoLat[lx][lz],
-                        geoLon[lx][lz]);}}
+                        geoLon[lx][lz]);}}}
 
-    // ── OTHER FEATURES ────────────────────────────────────
+    // ── OTHER FEATURES PASS 1: GROUND SURFACE AREAS ───────
+    // Parks, gardens, meadows, forests, parking, and aprons run FIRST so built
+    // fountains, pools, statues, monuments, walls, and platforms placed inside
+    // a park (e.g. Lustgarten fountain in Berlin, Jan Hus Memorial in Prague)
+    // are never overwritten by grass or park turf!
+    if(!isChunkValid(chunk))return false;
+    for(int lx=0;lx<16;lx++)
+        for(int lz=0;lz<16;lz++){
+            if(!validCell[lx][lz])continue;
+            for(OsmStructureIndex.OsmStructure s:
+                    structures)
+                switch(s.type){
+                    case GARDEN,PARK,FARMLAND,FOREST,
+                         MEADOW,PARKING,SAND,ROCK,
+                         APRON,RUNWAY->{
+                        activeStructure.set(s);
+                        processNonBuilding(
+                            chunk,pos,
+                            cx+lx,cz+lz,
+                            solidYs[lx][lz],s,
+                            geoLat[lx][lz],
+                            geoLon[lx][lz],
+                            roads,bridges,railways);}
+                    default->{}}
+        }
+
+    // ── OTHER FEATURES PASS 2: FOUNTAINS, MONUMENTS, POOLS, PLATFORMS & WALLS ─
     if(!isChunkValid(chunk))return false;
     for(int lx=0;lx<16;lx++)
         for(int lz=0;lz<16;lz++){
@@ -922,23 +1097,241 @@ public boolean generateStructuresFromList(
                 switch(s.type){
                     case BUILDING,BUILDING_PART,
                          BRIDGE,ROAD,FOOTWAY,
-                         CYCLEWAY,RAILWAY,PIER->{}
-                    default->processNonBuilding(
-                        chunk,pos,
-                        cx+lx,cz+lz,
-                        solidYs[lx][lz],s,
-                        geoLat[lx][lz],
-                        geoLon[lx][lz],
-                        roads,bridges,railways);}
+                         CYCLEWAY,RAILWAY,PIER,
+                         STREET_LAMP,NODE_FEATURE,
+                         GARDEN,PARK,FARMLAND,FOREST,
+                         MEADOW,PARKING,SAND,ROCK,
+                         APRON,RUNWAY,
+                         TREE_ROW,TREE->{}
+                    default->{
+                        activeStructure.set(s);
+                        processNonBuilding(
+                            chunk,pos,
+                            cx+lx,cz+lz,
+                            solidYs[lx][lz],s,
+                            geoLat[lx][lz],
+                            geoLon[lx][lz],
+                            roads,bridges,railways);}}
+            for(OsmStructureIndex.OsmStructure s:
+                    structures)
+                switch(s.type){
+                    case TREE_ROW,TREE->{
+                        activeStructure.set(s);
+                        processNonBuilding(
+                            chunk,pos,
+                            cx+lx,cz+lz,
+                            solidYs[lx][lz],s,
+                            geoLat[lx][lz],
+                            geoLon[lx][lz],
+                            roads,bridges,railways);}
+                    default->{}}
         }
 
+    // ── STREET FURNITURE & POINT NODES (FINAL PASS) ───────
+    // Placed AFTER trees, hedges, parks, and platforms so foliage or platform slabs
+    // never overwrite benches, waste baskets, bollards, signals, or buffer stops!
+    if(config.streetLights){
+        if(!isChunkValid(chunk))return false;
+        for(int lx=0;lx<16;lx++)
+            for(int lz=0;lz<16;lz++){
+                if(!validCell[lx][lz])continue;
+                for(OsmStructureIndex.OsmStructure s:
+                        structures){
+                    if(s.underground||s.indoorUpperLevel)continue;
+                    if(s.type==OsmStructureIndex.StructureType.STREET_LAMP){
+                        activeStructure.set(s);
+                        placeStreetLamp(chunk,pos,
+                            cx+lx,cz+lz,
+                            solidYs[lx][lz],s,
+                            geoLat[lx][lz],
+                            geoLon[lx][lz]);
+                    }else if(s.type==OsmStructureIndex.StructureType.NODE_FEATURE){
+                        activeStructure.set(s);
+                        placeNodeFeature(chunk,pos,
+                            cx+lx,cz+lz,
+                            solidYs[lx][lz],s,
+                            geoLat[lx][lz],
+                            geoLon[lx][lz],
+                            roads,railways);}}}}
+
     if(!isChunkValid(chunk))return false;
+    enforceChunkInvariants(chunk, pos, cx, cz, solidYs, validCell);
     return true;
+    }finally{
+        commitAttributionCapture(level, chunk.getPos(), true);
+        activeChunkBuildings.remove();
+        activeChunkRailways.remove();
+        activeChunkDoorPorches.remove();}
 }
+
+    /**
+     * Sub-millisecond end-of-chunk structural Y-level & clearance verifier:
+     *  1. Ensures every placed rail has solid ballast underneath and 2 blocks of clear headroom.
+     *  2. Repairs any orphaned half-door and ensures solid threshold support at y-1.
+     *  3. Anchors surface props at solidYs+1 if terrain carving left air at solidYs.
+     */
+    public void enforceChunkInvariants(
+            ChunkAccess chunk,
+            BlockPos.MutableBlockPos pos,
+            int cx, int cz,
+            int[][] solidYs,
+            boolean[][] validCell) {
+        int minY = chunk.getMinBuildHeight();
+        int maxY = chunk.getMaxBuildHeight() - 2;
+        activeStructure.remove();
+        for (int lx = 0; lx < 16; lx++) {
+            int bx = cx + lx;
+            for (int lz = 0; lz < 16; lz++) {
+                if (!validCell[lx][lz]) continue;
+                int bz = cz + lz;
+                int sy = Math.max(minY + 1, Math.min(maxY - 2, solidYs[lx][lz]));
+                // Check surface prop support at sy+1
+                pos.set(bx, sy + 1, bz);
+                BlockState topProp = chunk.getBlockState(pos);
+                if (!topProp.isAir() && !isWaterBlock(topProp)) {
+                    pos.set(bx, sy, bz);
+                    if (chunk.getBlockState(pos).isAir()) {
+                        chunk.setBlockState(pos, POLISHED_ANDESITE, false);
+                    }
+                }
+                // Scan active structure band [sy - 24 .. sy + 36] for rail & door invariants
+                int scanLo = Math.max(minY + 1, sy - 24);
+                int scanHi = Math.min(maxY - 1, sy + 36);
+                for (int y = scanLo; y <= scanHi; y++) {
+                    pos.set(bx, y, bz);
+                    BlockState st = chunk.getBlockState(pos);
+                    if (st.isAir()) continue;
+                    if (st.getBlock() instanceof net.minecraft.world.level.block.BaseRailBlock) {
+                        pos.set(bx, y - 1, bz);
+                        if (chunk.getBlockState(pos).isAir() || isWaterBlock(chunk.getBlockState(pos))) {
+                            chunk.setBlockState(pos, ROAD_GRAVEL, false);
+                        }
+                        for (int hy = 1; hy <= 2 && y + hy <= maxY; hy++) {
+                            pos.set(bx, y + hy, bz);
+                            BlockState ab = chunk.getBlockState(pos);
+                            if (!ab.isAir() && !(ab.getBlock() instanceof net.minecraft.world.level.block.BaseRailBlock)) {
+                                chunk.setBlockState(pos, AIR, false);
+                            }
+                        }
+                    } else if (st.getBlock() instanceof net.minecraft.world.level.block.DoorBlock) {
+                        net.minecraft.world.level.block.state.properties.DoubleBlockHalf half =
+                            st.getValue(net.minecraft.world.level.block.DoorBlock.HALF);
+                        if (half == net.minecraft.world.level.block.state.properties.DoubleBlockHalf.LOWER) {
+                            pos.set(bx, y - 1, bz);
+                            if (chunk.getBlockState(pos).isAir()) {
+                                chunk.setBlockState(pos, SMOOTH_STONE, false);
+                            }
+                            pos.set(bx, y + 1, bz);
+                            if (!(chunk.getBlockState(pos).getBlock() instanceof net.minecraft.world.level.block.DoorBlock)) {
+                                chunk.setBlockState(
+                                    pos,
+                                    st.setValue(
+                                        net.minecraft.world.level.block.DoorBlock.HALF,
+                                        net.minecraft.world.level.block.state.properties.DoubleBlockHalf.UPPER),
+                                    false);
+                            }
+                        } else {
+                            pos.set(bx, y - 1, bz);
+                            if (!(chunk.getBlockState(pos).getBlock() instanceof net.minecraft.world.level.block.DoorBlock)) {
+                                pos.set(bx, y, bz);
+                                chunk.setBlockState(pos, AIR, false);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private record DoorPorch(
+            int outX,
+            int outZ,
+            Direction outwardDir,
+            int baseY,
+            BlockState floorBlock,
+            BlockState stepBlock,
+            OsmStructureIndex.OsmStructure owner) {}
+
+    private final ThreadLocal<List<OsmStructureIndex.OsmStructure>>
+        activeChunkBuildings =
+            ThreadLocal.withInitial(List::of);
+    private final ThreadLocal<List<OsmStructureIndex.OsmStructure>>
+        activeChunkRailways =
+            ThreadLocal.withInitial(List::of);
+    private final ThreadLocal<List<DoorPorch>>
+        activeChunkDoorPorches =
+            new ThreadLocal<>();
+
+    private void carveBuriedDoorPorches(
+            ChunkAccess chunk,
+            BlockPos.MutableBlockPos pos,
+            int cx, int cz,
+            List<DoorPorch> doorPorches) {
+        int maxY = chunk.getMaxBuildHeight() - 2;
+        for (DoorPorch dp : doorPorches) {
+            int lx1 = dp.outX() - cx;
+            int lz1 = dp.outZ() - cz;
+            if (lx1 < 0 || lx1 >= 16 || lz1 < 0 || lz1 >= 16) continue;
+            pos.set(dp.outX(), dp.baseY() + 1, dp.outZ());
+            BlockState b1 = chunk.getBlockState(pos);
+            pos.set(dp.outX(), dp.baseY() + 2, dp.outZ());
+            BlockState b2 = chunk.getBlockState(pos);
+            if ((b1.isAir() && b2.isAir())
+                    || b1.getBlock() instanceof net.minecraft.world.level.block.DoorBlock
+                    || b2.getBlock() instanceof net.minecraft.world.level.block.DoorBlock) {
+                continue;
+            }
+            activeStructure.set(dp.owner());
+            pos.set(dp.outX(), dp.baseY(), dp.outZ());
+            if (chunk.getBlockState(pos).isAir()) {
+                setOwned(chunk, pos, dp.floorBlock(), false);
+            }
+            for (int dy = 1; dy <= 3 && dp.baseY() + dy <= maxY; dy++) {
+                pos.set(dp.outX(), dp.baseY() + dy, dp.outZ());
+                BlockState cur = chunk.getBlockState(pos);
+                if (!cur.isAir() && !(cur.getBlock() instanceof net.minecraft.world.level.block.DoorBlock)) {
+                    setOwned(chunk, pos, AIR, false);
+                }
+            }
+            // If uphill cliff terrain was >= 2 blocks above baseY, carve a 2nd step block outward!
+            int x2 = dp.outX() + dp.outwardDir().getStepX();
+            int z2 = dp.outZ() + dp.outwardDir().getStepZ();
+            int lx2 = x2 - cx;
+            int lz2 = z2 - cz;
+            if (lx2 >= 0 && lx2 < 16 && lz2 >= 0 && lz2 < 16) {
+                pos.set(x2, dp.baseY() + 2, z2);
+                BlockState stepCheck = chunk.getBlockState(pos);
+                if (!stepCheck.isAir()
+                        && !(stepCheck.getBlock() instanceof net.minecraft.world.level.block.DoorBlock)
+                        && !isBuildingBlock(stepCheck)) {
+                    if (dp.baseY() + 1 <= maxY) {
+                        pos.set(x2, dp.baseY() + 1, z2);
+                        setOwned(chunk, pos, stepStairState(dp.stepBlock(), dp.outwardDir()), false);
+                    }
+                    for (int dy = 2; dy <= 3 && dp.baseY() + dy <= maxY; dy++) {
+                        pos.set(x2, dp.baseY() + dy, z2);
+                        if (!chunk.getBlockState(pos).isAir()) {
+                            setOwned(chunk, pos, AIR, false);
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     // ================================================================
     // TERRAIN HELPERS
     // ================================================================
+
+    private boolean isPlacedBarrierOrFoliage(BlockState s){
+        return s.is(Blocks.STONE_BRICK_WALL)
+            ||s.is(Blocks.COBBLESTONE_WALL)
+            ||s.is(Blocks.OAK_FENCE)
+            ||s.is(Blocks.SPRUCE_FENCE)
+            ||s.is(Blocks.OAK_LEAVES)
+            ||s.is(Blocks.BIRCH_LEAVES)
+            ||s.is(Blocks.SPRUCE_LEAVES)
+            ||s.is(Blocks.DEEPSLATE_BRICKS);}
 
     private int findSolidGround(ChunkAccess chunk,
             BlockPos.MutableBlockPos pos,
@@ -954,21 +1347,12 @@ public boolean generateStructuresFromList(
                 BlockState above=chunk.getBlockState(pos);
                 if(above.isAir()||isWaterBlock(above))
                     break;
-                // Never climb a PLACED structure. This also
-                // runs on already-built chunks (the async
-                // placement road, placeSingleBlock): there a
-                // finished building plus the metro deck above
-                // it are one unbroken solid stack, and climbing
-                // it made "ground" the roof — the same building
-                // was built again on the deck and the rail was
-                // stamped on the copy's roof (owner's world
-                // newworld1: stone tower at Secunderabad,
-                // copies at y 599..628 and y 631..661, rail
-                // at y 663). Terrain tops are natural blocks;
-                // climbing them is unchanged.
+                // Never climb a PLACED structure, wall, fence,
+                // or hedge on initial or async refill passes.
                 if(isBuildingBlock(above)
                     ||isRoadBlock(above)
-                    ||isBridgeDeckBlock(above))
+                    ||isBridgeDeckBlock(above)
+                    ||isPlacedBarrierOrFoliage(above))
                     break;
                 y++;}
             return y;}
@@ -978,6 +1362,28 @@ public boolean generateStructuresFromList(
             if(!state.isAir()&&!isWaterBlock(state))
                 return y;}
         return surfaceY;}
+
+
+
+    private ChunkAccess resolveHaloChunk(
+            net.minecraft.world.level.LevelAccessor level,
+            ChunkAccess centerChunk,
+            int targetChunkX,
+            int targetChunkZ){
+        if(targetChunkX==centerChunk.getPos().x
+                &&targetChunkZ==centerChunk.getPos().z)
+            return centerChunk;
+        if(level==null)return null;
+        try{
+            if(level.hasChunk(targetChunkX,targetChunkZ))
+                return level.getChunk(
+                    targetChunkX,targetChunkZ);
+        }catch(Exception ignored){}
+        return null;}
+
+
+
+
 
     private int findWaterSurface(ChunkAccess chunk,
             BlockPos.MutableBlockPos pos,
@@ -1016,22 +1422,66 @@ public boolean generateStructuresFromList(
             String colour,boolean isRoof){
         if(colour==null||colour.isEmpty())
             return isRoof?ROOF_STONE_BRICK:BRICK;
-        int[] rgb=parseColour(colour);
+        String norm=colour.trim().toLowerCase(java.util.Locale.ROOT);
+        int semi=norm.indexOf(';');
+        if(semi>0)norm=norm.substring(0,semi).trim();
+        switch(norm){
+            case "copper","verdigris","patina"->
+                {return Blocks.OXIDIZED_COPPER.defaultBlockState();}
+            case "sand","sandstone","beige","tan","bisque","cream","ivory","wheat","khaki"->
+                {return isRoof?SANDSTONE:Blocks.SMOOTH_SANDSTONE.defaultBlockState();}
+            case "brown","darkbrown","saddlebrown","chocolate","sienna","umber","coffee"->
+                {return BROWN_CONCRETE;}
+            case "lightbrown","peru","burlywood"->
+                {return BROWN_TERRACOTTA;}
+            case "brick","firebrick","darkred","maroon","burgundy","terracotta","rust"->
+                {return isRoof?ROOF_BRICK:BRICK;}
+            case "slate","anthracite","charcoal","darkslategray","darkslategrey"->
+                {return isRoof?Blocks.DEEPSLATE_TILES.defaultBlockState():GRAY_CONCRETE;}
+            case "gold","ochre","mustard","amber","goldenrod"->
+                {return YELLOW_TERRACOTTA;}
+            default->{}
+        }
+        int[] rgb=parseColour(norm);
         if(rgb==null)
             return isRoof?ROOF_STONE_BRICK:BRICK;
         int r=rgb[0],g=rgb[1],b=rgb[2];
         double l=(r+g+b)/3.0;
         int mx=Math.max(r,Math.max(g,b));
-        int df=mx-Math.min(r,Math.min(g,b));
-        if(df<30){
-            if(l>200)return WHITE_CONCRETE;
-            if(l>160)return LIGHT_GRAY_CONCRETE;
-            if(l>100)return GRAY_CONCRETE;
-            return BLACK_CONCRETE;}
+        int mn=Math.min(r,Math.min(g,b));
+        int df=mx-mn;
+
+        // Pale verdigris / oxidized copper patina (e.g. Berliner Dom #b4c9b3)
+        if(g==mx&&g>=130&&df>=14&&df<=65&&g>=r+8&&g>=b+8){
+            return Blocks.OXIDIZED_COPPER.defaultBlockState();
+        }
+        // Warm limestone, sandstone, cream, and beige facades (#e2c6a9, #e7cdb4, #E3E1C8)
+        if(r>=180&&g>=155&&b>=110&&r>=g-6&&g>=b&&(r-b)>=16&&(r-b)<=90){
+            return isRoof?SANDSTONE:Blocks.SMOOTH_SANDSTONE.defaultBlockState();
+        }
+        if(df<25){
+            if(l>205)return WHITE_CONCRETE;
+            if(l>150)return LIGHT_GRAY_CONCRETE;
+            if(l>85)return GRAY_CONCRETE;
+            return isRoof?Blocks.DEEPSLATE_TILES.defaultBlockState():BLACK_CONCRETE;}
+        // Yellow & gold (#ffeb34, #ffd700) — checked BEFORE r==mx orange branch!
+        if(r>=175&&g>=155&&b<110&&Math.abs(r-g)<=55){
+            return(r>235&&g>235&&b<40)?YELLOW_CONCRETE:YELLOW_TERRACOTTA;
+        }
         if(r==mx){
-            if(g>100&&b<80)return ORANGE_CONCRETE;
-            if(g<80)return RED_CONCRETE;
-            return LIGHT_GRAY_CONCRETE;}
+            // Earthy browns & brownstones (e.g. rgb(139,69,19), #8b4513, #6e472b)
+            if(r>=55&&r<=185&&g>=30&&g<=135&&b<g&&(r-b)>=30&&(g-b)>=12&&r<g*3){
+                return l<110?BROWN_CONCRETE:BROWN_TERRACOTTA;
+            }
+            // Brick, firebrick & terracotta reds (darker/muted reds vs pure neon red)
+            if(r<=205&&g>=20&&g<=110&&b<=95){
+                return isRoof?ROOF_BRICK:BRICK;
+            }
+            if(g>=100&&b<80){
+                return(r<225&&g<155)?ORANGE_TERRACOTTA:ORANGE_CONCRETE;
+            }
+            if(g<80&&b<80)return RED_CONCRETE;
+            return WHITE_TERRACOTTA;}
         if(g==mx){
             if(r>150)return YELLOW_CONCRETE;
             return LIME_CONCRETE;}
@@ -1052,7 +1502,11 @@ public boolean generateStructuresFromList(
             if(l>180)return WHITE_TERRACOTTA;
             if(l>120)return LIGHT_GRAY_TERRACOTTA;
             return BROWN_TERRACOTTA;}
+        if(r>=175&&g>=155&&b<110&&Math.abs(r-g)<=55)
+            return YELLOW_TERRACOTTA;
         if(r==mx){
+            if(r<=185&&g>=30&&g<=135&&b<g&&(g-b)>=12)
+                return BROWN_TERRACOTTA;
             if(g>100)return ORANGE_TERRACOTTA;
             return RED_TERRACOTTA;}
         if(g==mx&&r>150)return YELLOW_TERRACOTTA;
@@ -1060,21 +1514,42 @@ public boolean generateStructuresFromList(
 
     private static int[] parseColour(String s){
         if(s==null)return null;
-        s=s.trim().toLowerCase();
+        s=s.trim().toLowerCase(java.util.Locale.ROOT);
+        int semi=s.indexOf(';');
+        if(semi>0)s=s.substring(0,semi).trim();
+        s=s.replace("_","").replace("-","").replace(" ","");
         return switch(s){
-            case "white"->new int[]{255,255,255};
-            case "black"->new int[]{0,0,0};
-            case "red"->new int[]{255,0,0};
-            case "orange"->new int[]{255,165,0};
-            case "yellow"->new int[]{255,255,0};
-            case "green"->new int[]{0,128,0};
-            case "blue"->new int[]{0,0,255};
-            case "brown"->new int[]{139,69,19};
-            case "gray","grey"->new int[]{128,128,128};
-            case "silver"->new int[]{192,192,192};
+            case "white","snow","ghostwhite"->new int[]{255,255,255};
+            case "offwhite","ivory","floralwhite","seashell","oldlace","linen","cornsilk"->new int[]{242,235,218};
+            case "cream","bisque","wheat","moccasin","navajowhite","peachpuff"->new int[]{236,216,188};
             case "beige"->new int[]{245,245,220};
-            case "tan"->new int[]{210,180,140};
+            case "sand","sandstone"->new int[]{226,198,169};
+            case "tan","khaki","darkkhaki"->new int[]{210,180,140};
+            case "lightbrown","peru","burlywood"->new int[]{181,137,90};
+            case "brown","saddlebrown","chocolate","sienna","umber","coffee"->new int[]{139,69,19};
+            case "darkbrown"->new int[]{92,51,23};
+            case "black"->new int[]{0,0,0};
+            case "darkgray","darkgrey","charcoal","slate","darkslategray","darkslategrey","anthracite"->new int[]{78,82,86};
+            case "dimgray","dimgrey"->new int[]{105,105,105};
+            case "gray","grey"->new int[]{128,128,128};
+            case "silver","lightgray","lightgrey","gainsboro","ash"->new int[]{196,198,200};
+            case "red"->new int[]{255,0,0};
             case "brick"->new int[]{178,90,62};
+            case "firebrick","darkred","maroon","burgundy","crimson"->new int[]{156,38,34};
+            case "terracotta","rust","salmon","coral"->new int[]{192,96,68};
+            case "orange","darkorange"->new int[]{255,155,0};
+            case "ochre","mustard","amber","goldenrod"->new int[]{208,160,48};
+            case "gold"->new int[]{238,201,0};
+            case "yellow","lightyellow"->new int[]{255,245,50};
+            case "copper","verdigris","patina"->new int[]{140,182,158};
+            case "bronze","brass"->new int[]{145,112,64};
+            case "green","darkgreen","forestgreen","olive","darkolivegreen"->new int[]{48,112,48};
+            case "lightgreen","sage","mint","lime"->new int[]{145,195,135};
+            case "teal","turquoise","aqua","cyan"->new int[]{48,142,148};
+            case "blue","darkblue","navy","midnightblue"->new int[]{36,72,155};
+            case "lightblue","skyblue","steelblue","cornflowerblue"->new int[]{125,168,210};
+            case "pink","rose","lightpink","mistyrose"->new int[]{225,178,175};
+            case "purple","violet","plum","lavender","magenta"->new int[]{135,95,150};
             default->parseHexOrRgb(s);
         };}
 
@@ -1115,15 +1590,19 @@ public boolean generateStructuresFromList(
             List<OsmStructureIndex.OsmStructure> bridges){
         if(!s.containsPoint(lat,lon))return;
         int bh=hashOsmId(s.osmId);
-        BuildingStyle style=
+        BuildingStyle style=applyTagMappingOverrides(
             (s.colour!=null&&!s.colour.isEmpty())
             ?colourStyle(s,bh)
-            :determineBuildingStyle(s,bh);
+            :determineBuildingStyle(s,bh), s);
         int layerOffset=elevatedBuildingOffset(s,bridges);
-        if(s.layer<0)return;
-        int baseY=surfaceY+layerOffset;
+        int[] planY=getOrComputeBuildingPlanY(s,roads,bh,surfaceY);
+        int flatGroundY=planY[0];
+        int doorEdge=planY[1];
+        int baseY=flatGroundY+layerOffset;
         int wallHeight=resolveWallHeight(s);
-        int levels=estimateLevels(s);
+        int levels=Math.max(1,
+            Math.min(estimateLevels(s),
+                wallHeight/FLOOR_HEIGHT));
         int maxY=chunk.getMaxBuildHeight()-2;
         int minBuild=chunk.getMinBuildHeight();
 
@@ -1131,7 +1610,7 @@ public boolean generateStructuresFromList(
         // walkway or parking cover. Solid walls would make it a
         // sealed box; render a flat deck on corner posts instead.
         if("roof".equalsIgnoreCase(s.subType)){
-            placeCanopy(chunk,pos,bx,bz,surfaceY,
+            placeCanopy(chunk,pos,bx,bz,flatGroundY,
                 s,lat,lon,style,maxY);
             return;}
 
@@ -1149,8 +1628,13 @@ public boolean generateStructuresFromList(
                     ?(cornerD<CORNER_PILLAR_M
                         ?style.cornerPillar():AIR)
                     :AIR,false);}}
-        if(baseY-1>=minBuild){
-            pos.set(bx,baseY-1,bz);
+        // Solid foundation plinth from downhill terrain up to baseY - 1
+        // so hilly buildings have 100% flat floors AND zero floating walls.
+        int foundStart=Math.max(minBuild,
+            Math.min(surfaceY-1,baseY-1));
+        for(int fy=foundStart;fy<=baseY-1&&fy<=maxY;fy++){
+            if(layerOffset>0&&fy<baseY-1)continue;
+            pos.set(bx,fy,bz);
             setOwned(chunk, pos,
                 style.foundation(),false);}
 
@@ -1164,21 +1648,51 @@ public boolean generateStructuresFromList(
             edgeDist>=WALL_THICKNESS_M;
         int blockHash=
             TerraDensityFunctions.blockHash(bx,bz);
-        int doorEdge=findDoorEdge(s,roads,bh);
         int stairEdge=findLongestEdge(s);
 
         placeWallColumn(chunk,pos,bx,bz,baseY,
             wallHeight,maxY,s,lat,lon,style,
             isCorner,isWall,isInterior,blockHash,
             doorEdge,stairEdge,levels);
-        if(isInterior||isWall||isCorner)
-            placeRoof(chunk,pos,bx,bz,baseY,
-                wallHeight,maxY,s,lat,lon,style);
-        for(int y=wallHeight+1;y<=wallHeight+5;y++){
+        // Clear overhanging natural foliage/logs BEFORE placing the roof so
+        // pitched roofs are never covered by trees AND taller sibling building:parts
+        // are never sliced to AIR!
+        int roofClearTop=wallHeight
+            +Math.max(5,s.roofHeightBlocks()+3);
+        for(int y=wallHeight;y<=roofClearTop;y++){
             if(baseY+y>maxY)break;
             pos.set(bx,baseY+y,bz);
-            if(!chunk.getBlockState(pos).isAir())
-                setOwned(chunk, pos,AIR,false);}}
+            if(isNaturalCanopyOrPlantBlock(chunk.getBlockState(pos)))
+                setOwned(chunk, pos,AIR,false);}
+        if(isInterior||isWall||isCorner)
+            placeRoof(chunk,pos,bx,bz,baseY,
+                wallHeight,maxY,s,lat,lon,style);}
+
+    private static boolean isNaturalCanopyOrPlantBlock(BlockState st){
+        if(st==null||st.isAir())return false;
+        return st.is(Blocks.OAK_LEAVES)
+            ||st.is(Blocks.SPRUCE_LEAVES)
+            ||st.is(Blocks.BIRCH_LEAVES)
+            ||st.is(Blocks.JUNGLE_LEAVES)
+            ||st.is(Blocks.ACACIA_LEAVES)
+            ||st.is(Blocks.DARK_OAK_LEAVES)
+            ||st.is(Blocks.MANGROVE_LEAVES)
+            ||st.is(Blocks.CHERRY_LEAVES)
+            ||st.is(Blocks.AZALEA_LEAVES)
+            ||st.is(Blocks.FLOWERING_AZALEA_LEAVES)
+            ||st.is(Blocks.OAK_LOG)
+            ||st.is(Blocks.SPRUCE_LOG)
+            ||st.is(Blocks.BIRCH_LOG)
+            ||st.is(Blocks.JUNGLE_LOG)
+            ||st.is(Blocks.ACACIA_LOG)
+            ||st.is(Blocks.DARK_OAK_LOG)
+            ||st.is(Blocks.MANGROVE_LOG)
+            ||st.is(Blocks.VINE)
+            ||st.is(Blocks.SNOW)
+            ||st.is(Blocks.GRASS)
+            ||st.is(Blocks.TALL_GRASS)
+            ||st.is(Blocks.FERN)
+            ||st.is(Blocks.LARGE_FERN);}
 
     // Flat covered deck for building=roof canopies: slab roof at
     // the tagged height (default one storey), corner posts only,
@@ -1206,10 +1720,10 @@ public boolean generateStructuresFromList(
                 if(chunk.getBlockState(pos).isAir())
                     setOwned(chunk, pos,
                         style.cornerPillar(),false);}
-        // clear anything above the deck (trees etc.)
+        // clear overhanging foliage above the deck
         for(int y=roofY+1;y<=roofY+3&&y<=maxY;y++){
             pos.set(bx,y,bz);
-            if(!chunk.getBlockState(pos).isAir())
+            if(isNaturalCanopyOrPlantBlock(chunk.getBlockState(pos)))
                 setOwned(chunk, pos,AIR,false);}}
 
     private void placeBuildingPart(ChunkAccess chunk,
@@ -1218,23 +1732,42 @@ public boolean generateStructuresFromList(
             OsmStructureIndex.OsmStructure s,
             double lat,double lon,
             List<OsmStructureIndex.OsmStructure> roads,
-            List<OsmStructureIndex.OsmStructure> bridges){
+            List<OsmStructureIndex.OsmStructure> bridges,
+            boolean hasGroundPartOrHull){
         if(!s.containsPoint(lat,lon))return;
         int bh=hashOsmId(s.osmId);
-        BuildingStyle style=
+        BuildingStyle style=applyTagMappingOverrides(
             (s.colour!=null&&!s.colour.isEmpty())
             ?colourStyle(s,bh)
-            :determineBuildingStyle(s,bh);
+            :determineBuildingStyle(s,bh), s);
         int layerOffset=elevatedBuildingOffset(s,bridges);
-        if(s.layer<0)return;
+        int[] planY=getOrComputeBuildingPlanY(s,roads,bh,surfaceY);
+        int flatGroundY=planY[0];
+        int doorEdge=planY[1];
         int minHeightBlocks=s.minHeightBlocks();
-        int baseY=surfaceY+layerOffset
+        int baseY=flatGroundY+layerOffset
             +minHeightBlocks;
         int wallHeight=resolveWallHeight(s);
-        int partHeight=Math.max(FLOOR_HEIGHT,
-            wallHeight-minHeightBlocks);
-        int levels=estimateLevels(s);
+        // Pure S3DB dome/roof parts (where eaves == min_height and roof:height > 0,
+        // e.g. Berliner Dom dome way/24044997: height=75, min_height=50, roof:height=25)
+        // must have partHeight=0 so the dome starts right at min_height without an extra 4m drum!
+        int partHeight=(s.roofHeightBlocks()>0&&wallHeight<=minHeightBlocks)
+            ?0
+            :Math.max(FLOOR_HEIGHT,wallHeight-minHeightBlocks);
+        int levels=Math.max(1,
+            Math.min(estimateLevels(s),
+                Math.max(1,partHeight/FLOOR_HEIGHT)));
         int maxY=chunk.getMaxBuildHeight()-2;
+        int minBuild=chunk.getMinBuildHeight();
+
+        // Ground-based building:parts need the same hillside foundation plinth as fullBuildings
+        // so sloped hills never leave floating building:part walls!
+        if(minHeightBlocks==0&&layerOffset==0){
+            int foundStart=Math.max(minBuild,
+                Math.min(surfaceY-1,baseY-1));
+            for(int fy=foundStart;fy<=baseY-1&&fy<=maxY;fy++){
+                pos.set(bx,fy,bz);
+                setOwned(chunk,pos,style.foundation(),false);}}
 
         double edgeDist=edgeDistMeters(lat,lon,s);
         double cornerDist=cornerDistMeters(lat,lon,s);
@@ -1246,27 +1779,211 @@ public boolean generateStructuresFromList(
             edgeDist>=WALL_THICKNESS_M;
         int blockHash=
             TerraDensityFunctions.blockHash(bx,bz);
-        int doorEdge=findDoorEdge(s,roads,bh);
         int stairEdge=findLongestEdge(s);
 
-        if(minHeightBlocks>0&&(isWall||isCorner))
-            for(int y=surfaceY+layerOffset;
+        // Preserve S3DB arches, colonnades, cantilevers, and lower podium lobbies:
+        // only drop corner support columns beneath an elevated min_height>0 part if
+        // NO ground-level building/part covers this column, and never over roads!
+        if(minHeightBlocks>0&&!hasGroundPartOrHull&&isCorner)
+            for(int y=Math.min(surfaceY,flatGroundY)+layerOffset;
                     y<baseY;y++){
                 if(y>maxY)break;
                 pos.set(bx,y,bz);
-                setOwned(chunk, pos,
-                    style.wall(),false);}
+                BlockState cur=chunk.getBlockState(pos);
+                if(cur.isAir()&&!isRoadBlock(cur))
+                    setOwned(chunk,pos,style.cornerPillar(),false);}
 
-        placeWallColumn(chunk,pos,bx,bz,baseY,
-            partHeight,maxY,s,lat,lon,style,
-            isCorner,isWall,isInterior,blockHash,
-            doorEdge,stairEdge,levels);
+        if(partHeight>0){
+            placeWallColumn(chunk,pos,bx,bz,baseY,
+                partHeight,maxY,s,lat,lon,style,
+                isCorner,isWall,isInterior,blockHash,
+                doorEdge,stairEdge,levels);
+        }
+        int roofClearTop=partHeight
+            +Math.max(4,s.roofHeightBlocks()+2);
+        for(int y=partHeight;y<=roofClearTop;y++){
+            if(baseY+y>maxY)break;
+            pos.set(bx,baseY+y,bz);
+            if(isNaturalCanopyOrPlantBlock(chunk.getBlockState(pos)))
+                setOwned(chunk, pos,AIR,false);}
         if(isInterior||isWall||isCorner)
             placeRoof(chunk,pos,bx,bz,baseY,
                 partHeight,maxY,s,lat,lon,style);}
     // ================================================================
     // WALL COLUMN & STAIRS
     // ================================================================
+
+    private boolean isTrainShedBuilding(
+            OsmStructureIndex.OsmStructure s,
+            List<OsmStructureIndex.OsmStructure> railways) {
+        if (!isTransportationBuilding(s)) return false;
+        if (s.subType != null) {
+            String sub = s.subType.toLowerCase();
+            if ("train_station".equals(sub) || "railway_station".equals(sub)) {
+                return true;
+            }
+        }
+        if (railways != null) {
+            for (OsmStructureIndex.OsmStructure r : railways) {
+                if (r.maxLat >= s.minLat && r.minLat <= s.maxLat
+                        && r.maxLon >= s.minLon && r.minLon <= s.maxLon) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private boolean isNearSurfaceRailway(
+            double lat, double lon,
+            List<OsmStructureIndex.OsmStructure> railways,
+            double maxDistM) {
+        if (railways == null || railways.isEmpty()) return false;
+        for (OsmStructureIndex.OsmStructure r : railways) {
+            if (r.indoorUpperLevel) continue;
+            if (r.distanceToLine(lat, lon) <= maxDistM) return true;
+        }
+        return false;
+    }
+
+    /**
+     * Returns {@code 0} (not a door), {@code 1} (single door, left hinge),
+     * {@code 2} (double-door left leaf, left hinge), or {@code 3} (double-door right leaf, right hinge).
+     */
+    private int resolveDoorColumnMode(
+            int bx, int bz,
+            double lat, double lon,
+            OsmStructureIndex.OsmStructure s,
+            int closestEdge, int doorEdge,
+            boolean nearCardinal, Direction doorFacing) {
+        double edgeLen = edgeLengthMeters(s, closestEdge);
+        Direction rightDir = doorFacing.getClockWise();
+        int curAlong = bx * rightDir.getStepX() + bz * rightDir.getStepZ();
+
+        if (s.entranceNodes != null && s.entranceNodes.length > 0) {
+            double cos = Math.cos(Math.toRadians(lat));
+            OsmStructureIndex.OsmNode bestNode = null;
+            double bestD2 = 4.0; // <= 2.0m search window
+            for (OsmStructureIndex.OsmNode e : s.entranceNodes) {
+                double dLat = (lat - e.lat) * 111320.0;
+                double dLon = (lon - e.lon) * 111320.0 * cos;
+                double d2 = dLat * dLat + dLon * dLon;
+                if (d2 <= bestD2) {
+                    bestD2 = d2;
+                    bestNode = e;
+                }
+            }
+            if (bestNode == null) return 0;
+            if (!nearCardinal) {
+                return bestD2 <= 1.25 ? 1 : 0;
+            }
+            double ex = bx + 0.5, ez = bz + 0.5;
+            if (tdf != null) {
+                double[] pEnt = tdf.fromGeo(bestNode.lat, bestNode.lon);
+                if (pEnt != null && Double.isFinite(pEnt[0]) && Double.isFinite(pEnt[1])) {
+                    ex = pEnt[0];
+                    ez = pEnt[1];
+                }
+            } else {
+                ex = (bx + 0.5) - (lon - bestNode.lon) * 111320.0 * cos;
+                ez = (bz + 0.5) + (lat - bestNode.lat) * 111320.0;
+            }
+            int targetAlong = (int) Math.floor(ex * rightDir.getStepX() + ez * rightDir.getStepZ());
+            if (edgeLen >= 14.0) {
+                if (curAlong == targetAlong) return 2;
+                if (curAlong == targetAlong + 1) return 3;
+                return 0;
+            }
+            return curAlong == targetAlong ? 1 : 0;
+        }
+
+        if (closestEdge != doorEdge) return 0;
+        if (!nearCardinal) {
+            return Math.abs(edgeParameter(lat, lon, s, closestEdge) - 0.5)
+                < 0.85 / Math.max(1.0, edgeLen) ? 1 : 0;
+        }
+        if (Math.abs(edgeParameter(lat, lon, s, closestEdge) - 0.5)
+                > 2.5 / Math.max(2.5, edgeLen)) {
+            return 0;
+        }
+        int i = Math.floorMod(closestEdge, s.nodes.length);
+        int j = (i + 1) % s.nodes.length;
+        double mLat = 0.5 * (s.nodes[i].lat + s.nodes[j].lat);
+        double mLon = 0.5 * (s.nodes[i].lon + s.nodes[j].lon);
+        double mx = bx + 0.5, mz = bz + 0.5;
+        if (tdf != null) {
+            double[] pMid = tdf.fromGeo(mLat, mLon);
+            if (pMid != null && Double.isFinite(pMid[0]) && Double.isFinite(pMid[1])) {
+                mx = pMid[0];
+                mz = pMid[1];
+            }
+        } else {
+            double cos = Math.cos(Math.toRadians(lat));
+            mx = (bx + 0.5) - (lon - mLon) * 111320.0 * cos;
+            mz = (bz + 0.5) + (lat - mLat) * 111320.0;
+        }
+        int midAlong = (int) Math.floor(mx * rightDir.getStepX() + mz * rightDir.getStepZ());
+        if (edgeLen >= 10.0) {
+            if (curAlong == midAlong) return 2;
+            if (curAlong == midAlong + 1) return 3;
+            return 0;
+        }
+        return curAlong == midAlong ? 1 : 0;
+    }
+
+    private boolean hasSafeExteriorGroundOutsideDoorway(
+            ChunkAccess chunk,
+            BlockPos.MutableBlockPos pos,
+            int bx, int bz, int baseY,
+            int doorMode, Direction doorFacing) {
+        Direction outDir = doorFacing.getOpposite();
+        Direction rightDir = doorFacing.getClockWise();
+        int ox1 = bx + outDir.getStepX();
+        int oz1 = bz + outDir.getStepZ();
+        if (!hasExteriorSupportColumn(chunk, pos, ox1, oz1, baseY)) {
+            return false;
+        }
+        if (doorMode == 2) {
+            int ox2 = ox1 + rightDir.getStepX();
+            int oz2 = oz1 + rightDir.getStepZ();
+            return hasExteriorSupportColumn(chunk, pos, ox2, oz2, baseY);
+        }
+        if (doorMode == 3) {
+            int ox0 = ox1 - rightDir.getStepX();
+            int oz0 = oz1 - rightDir.getStepZ();
+            return hasExteriorSupportColumn(chunk, pos, ox0, oz0, baseY);
+        }
+        return true;
+    }
+
+    private boolean hasExteriorSupportColumn(
+            ChunkAccess chunk,
+            BlockPos.MutableBlockPos pos,
+            int ox, int oz, int baseY) {
+        int lx = ox - chunk.getPos().getMinBlockX();
+        int lz = oz - chunk.getPos().getMinBlockZ();
+        int minY = Math.max(chunk.getMinBuildHeight(), baseY - 4);
+        int maxY = Math.min(chunk.getMaxBuildHeight() - 2, baseY + 2);
+        if (lx >= 0 && lx < 16 && lz >= 0 && lz < 16) {
+            for (int y = maxY; y >= minY; y--) {
+                pos.set(ox, y, oz);
+                BlockState bs = chunk.getBlockState(pos);
+                if (!bs.isAir() && !isWaterBlock(bs) && !isNaturalCanopyOrPlantBlock(bs)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        if (tdf != null) {
+            try {
+                TerraDensityFunctions.TerrainColumn tc = tdf.classify(ox, oz);
+                if (tc != null && tc.type == TerraDensityFunctions.TerrainType.LAND) {
+                    return (baseY - tc.surfaceY) <= 4;
+                }
+            } catch (Exception ignored) {}
+        }
+        return true;
+    }
 
     private void placeWallColumn(ChunkAccess chunk,
             BlockPos.MutableBlockPos pos,
@@ -1277,6 +1994,25 @@ public boolean generateStructuresFromList(
             boolean isInterior,int blockHash,
             int doorEdge,int stairEdge,int levels){
 
+        List<OsmStructureIndex.OsmStructure> chunkRails = activeChunkRailways.get();
+        boolean trainShed = isTrainShedBuilding(s, chunkRails);
+        boolean trackPortal = trainShed
+            && isNearSurfaceRailway(lat, lon, chunkRails, isCorner ? 1.8 : 3.0);
+        int portalTop = Math.min(Math.max(3, wallHeight - 2), 5);
+
+        if((isCorner||isWall)&&trackPortal){
+            for(int y=0;y<wallHeight&&baseY+y<=maxY;y++){
+                pos.set(bx,baseY+y,bz);
+                if(y==0){
+                    setOwned(chunk,pos,style.floor(),false);
+                }else if(y<=portalTop){
+                    setOwned(chunk,pos,AIR,false);
+                }else{
+                    setOwned(chunk,pos,
+                        isCorner?style.cornerPillar():style.wall(),false);}}
+            return;
+        }
+
         if(isCorner){
             for(int y=0;y<wallHeight
                     &&baseY+y<=maxY;y++){
@@ -1286,27 +2022,81 @@ public boolean generateStructuresFromList(
         }else if(isWall){
             int closestEdge=
                 findClosestEdge(lat,lon,s);
-            boolean isDoorBlock=
-                (closestEdge==doorEdge)
-                &&isDoorPosition(lat,lon,s,
-                    closestEdge);
+            double edgeD=edgeDistMeters(lat,lon,s);
+            boolean nearCardinal=
+                isNearCardinalEdge(s,closestEdge);
+            Direction doorFacing=nearCardinal
+                ?doorInwardFacing(s,closestEdge)
+                :Direction.NORTH;
+            int doorMode=(s.minHeightBlocks()>0||s.layer>0)
+                ?0
+                :resolveDoorColumnMode(
+                    bx,bz,lat,lon,s,closestEdge,doorEdge,
+                    nearCardinal,doorFacing);
+            if(doorMode!=0&&!hasSafeExteriorGroundOutsideDoorway(
+                    chunk,pos,bx,bz,baseY,doorMode,doorFacing)){
+                doorMode=0;
+            }
+            boolean isDoorBlock=doorMode!=0;
+            boolean cardinalDoor=false;
+            if(isDoorBlock&&nearCardinal){
+                if(tdf!=null){
+                    double[] outGeo=tdf.toGeo(
+                        bx-doorFacing.getStepX(),
+                        bz-doorFacing.getStepZ());
+                    cardinalDoor=outGeo!=null
+                        &&!s.containsPoint(
+                            outGeo[1],outGeo[0]);
+                }else{
+                    cardinalDoor=edgeD<0.95;
+                }
+            }
+            if(isDoorBlock&&cardinalDoor){
+                List<DoorPorch> porches=activeChunkDoorPorches.get();
+                if(porches!=null){
+                    Direction outDir=doorFacing.getOpposite();
+                    porches.add(new DoorPorch(
+                        bx+outDir.getStepX(),
+                        bz+outDir.getStepZ(),
+                        outDir,baseY,
+                        style.floor(),style.stepBlock(),s));
+                }
+            }
+            net.minecraft.world.level.block.state.properties.DoorHingeSide hingeSide =
+                (doorMode==3)
+                    ?net.minecraft.world.level.block.state.properties.DoorHingeSide.RIGHT
+                    :net.minecraft.world.level.block.state.properties.DoorHingeSide.LEFT;
             boolean hasWindow=!isDoorBlock
                 &&isWindowPosition(lat,lon,s,
-                    edgeDistMeters(lat,lon,s),
-                    blockHash);
+                    edgeD,blockHash);
             for(int y=0;y<wallHeight
                     &&baseY+y<=maxY;y++){
                 pos.set(bx,baseY+y,bz);
                 int fl=y/FLOOR_HEIGHT;
                 int yf=y%FLOOR_HEIGHT;
                 if(isDoorBlock&&fl==0){
+                    if(yf==0){
+                        setOwned(chunk, pos,
+                            style.floor(),false);
+                        continue;}
                     if(yf==1){
                         setOwned(chunk, pos,
-                            style.doorLower(),false);
+                            cardinalDoor
+                            ?style.doorLower()
+                                .setValue(net.minecraft.world.level.block.DoorBlock.FACING, doorFacing)
+                                .setValue(net.minecraft.world.level.block.DoorBlock.HINGE, hingeSide)
+                            :AIR,false);
                         continue;}
                     if(yf==2){
                         setOwned(chunk, pos,
-                            style.doorUpper(),false);
+                            cardinalDoor
+                            ?style.doorUpper()
+                                .setValue(net.minecraft.world.level.block.DoorBlock.FACING, doorFacing)
+                                .setValue(net.minecraft.world.level.block.DoorBlock.HINGE, hingeSide)
+                            :AIR,false);
+                        continue;}
+                    if(!cardinalDoor&&yf==3&&wallHeight>=5){
+                        setOwned(chunk, pos,AIR,false);
                         continue;}}
                 if(hasWindow&&yf==2){
                     setOwned(chunk, pos,
@@ -1325,47 +2115,61 @@ public boolean generateStructuresFromList(
                 setOwned(chunk, pos,
                     style.wall(),false);}
         }else if(isInterior){
-            double len=edgeLengthMeters(s,stairEdge);
-            double midAlong=len/2.0;
-            int nA=stairEdge;
-            int nB=(stairEdge+1)%s.nodes.length;
-            double dEdgeM=OsmStructureIndex
-                .OsmStructure.ptSegDist(lat,lon,
-                    s.nodes[nA].lat,s.nodes[nA].lon,
-                    s.nodes[nB].lat,s.nodes[nB].lon)
-                *111320.0;
-            double dAlongM=edgeParameter(lat,lon,s,
-                stairEdge)*len;
-            boolean isStairZone=
-                (levels>=MIN_LEVELS_FOR_STAIRS)
-                &&(dAlongM>=midAlong-1.0
-                    &&dAlongM<=midAlong+1.0)
-                &&(dEdgeM>=WALL_THICKNESS_M
-                    &&dEdgeM<=WALL_THICKNESS_M+4.5);
+            if(trainShed){
+                // Open vaulted train shed (e.g. King's Cross / St Pancras):
+                // single concourse ground floor at y=0 and open air up to the vaulted roof!
+                for(int y=0;y<wallHeight&&baseY+y<=maxY;y++){
+                    pos.set(bx,baseY+y,bz);
+                    setOwned(chunk,pos,y==0?style.floor():AIR,false);
+                }
+                if(config.buildingDetail>=2&&blockHash%16==0&&wallHeight>=4){
+                    int lightY=baseY+wallHeight-1;
+                    if(lightY<=maxY){
+                        pos.set(bx,lightY,bz);
+                        if(chunk.getBlockState(pos).isAir())
+                            setOwned(chunk,pos,style.interiorLight(),false);
+                    }
+                }
+                return;
+            }
+            int[] stairPlan = (levels >= MIN_LEVELS_FOR_STAIRS)
+                ? getOrComputeBuildingStairPlan(s, levels)
+                : NO_BUILDING_STAIR_PLAN;
+            boolean inStairwell = false;
+            boolean laneA = false;
+            int k = 0;
+            Direction dirFwd = Direction.SOUTH;
+            if (stairPlan.length == 4) {
+                int sx0 = stairPlan[0];
+                int sz0 = stairPlan[1];
+                int axis = stairPlan[2];
+                int laneW = stairPlan[3];
+                int totalW = (levels >= 3) ? laneW * 2 : laneW;
+                k = (axis == 0) ? (bx - sx0) : (bz - sz0);
+                int w = (axis == 0) ? (bz - sz0) : (bx - sx0);
+                if (k >= 0 && k <= 4 && w >= 0 && w < totalW) {
+                    inStairwell = true;
+                    laneA = w < laneW;
+                    dirFwd = (axis == 0) ? Direction.EAST : Direction.SOUTH;
+                }
+            }
 
-            if(isStairZone){
-                int stepIndex=Math.max(1,Math.min(4,
-                    (int)Math.floor(
-                        dEdgeM-WALL_THICKNESS_M)+1));
+            if(inStairwell){
+                BlockState stairAB=stepStairState(
+                    style.stepBlock(),dirFwd);
+                BlockState stairBA=stepStairState(
+                    style.stepBlock(),
+                    dirFwd.getOpposite());
                 for(int y=0;y<wallHeight
                         &&baseY+y<=maxY;y++){
                     pos.set(bx,baseY+y,bz);
-                    int fl=y/FLOOR_HEIGHT;
-                    int yf=y%FLOOR_HEIGHT;
-                    if(fl>=levels){
-                        setOwned(chunk, pos,
-                            AIR,false);continue;}
-                    if(yf==0){
-                        setOwned(chunk, pos,
-                            fl==0?style.floor():AIR,
-                            false);
-                    }else if(yf==stepIndex
-                            &&fl<levels-1){
-                        setOwned(chunk, pos,
-                            style.stepBlock(),false);
-                    }else{
-                        setOwned(chunk, pos,
-                            AIR,false);}}
+                    BlockState blk=
+                        interiorStairwellBlock(
+                            y,levels,laneA,k,
+                            style.floor(),
+                            style.stepBlock(),
+                            stairAB,stairBA);
+                    setOwned(chunk,pos,blk,false);}
             }else{
                 for(int y=0;y<wallHeight
                         &&baseY+y<=maxY;y++){
@@ -1401,25 +2205,30 @@ public boolean generateStructuresFromList(
         if(!s.containsPoint(lat,lon))return;
         int roofBaseY=baseY+wallHeight;
         int roofH=s.roofHeightBlocks();
-        String shape=s.roofShape!=null
-            ?s.roofShape.toLowerCase():"flat";
-        switch(shape){
-            case "pyramidal"->placeRoofPyramidal(
+        RoofType rt=style.roofType();
+        if(s.roofShape!=null&&!s.roofShape.isEmpty()){
+            rt=resolveRoofType(s.roofShape,0,1);
+        }
+        switch(rt){
+            case PYRAMIDAL->placeRoofPyramidal(
                 chunk,pos,bx,bz,roofBaseY,roofH,
                 maxY,s,lat,lon,style);
-            case "gabled"->placeRoofGabled(
+            case GABLED->placeRoofGabled(
                 chunk,pos,bx,bz,roofBaseY,roofH,
                 maxY,s,lat,lon,style);
-            case "hipped"->placeRoofHipped(
+            case HIPPED->placeRoofHipped(
                 chunk,pos,bx,bz,roofBaseY,roofH,
                 maxY,s,lat,lon,style);
-            case "dome"->placeRoofDome(
+            case DOME->placeRoofDome(
                 chunk,pos,bx,bz,roofBaseY,roofH,
                 maxY,s,lat,lon,style);
-            case "onion"->placeRoofOnion(
+            case ONION->placeRoofOnion(
                 chunk,pos,bx,bz,roofBaseY,roofH,
                 maxY,s,lat,lon,style);
-            case "mansard"->placeRoofMansard(
+            case MANSARD->placeRoofMansard(
+                chunk,pos,bx,bz,roofBaseY,roofH,
+                maxY,s,lat,lon,style);
+            case SKILLION->placeRoofSkillion(
                 chunk,pos,bx,bz,roofBaseY,roofH,
                 maxY,s,lat,lon,style);
             default->{
@@ -1428,12 +2237,51 @@ public boolean generateStructuresFromList(
                     setOwned(chunk, pos,
                         style.roof(),false);}}}}
 
-    private void placeRoofPyramidal(ChunkAccess c,BlockPos.MutableBlockPos p,int bx,int bz,int rb,int rh,int my,OsmStructureIndex.OsmStructure s,double lat,double lon,BuildingStyle st){double ed=edgeDistMeters(lat,lon,s);double mi=Math.max(1,maxInsetMeters(s));int rise=(int)Math.round(Math.min(1.0,ed/mi)*rh);int ry=rb+rise;if(ry<=my){p.set(bx,ry,bz);setOwned(c, p,st.roof(),false);}}
-    private void placeRoofGabled(ChunkAccess c,BlockPos.MutableBlockPos p,int bx,int bz,int rb,int rh,int my,OsmStructureIndex.OsmStructure s,double lat,double lon,BuildingStyle st){double cl=(s.minLat+s.maxLat)/2.0;double ls=(s.maxLat-s.minLat)*111320.0;double ls2=(s.maxLon-s.minLon)*111320.0*Math.cos(Math.toRadians(cl));double hw,pd;if(ls>=ls2){hw=ls2/2.0;pd=Math.abs(lon-(s.minLon+s.maxLon)/2.0)*111320.0*Math.cos(Math.toRadians(lat));}else{hw=ls/2.0;pd=Math.abs(lat-(s.minLat+s.maxLat)/2.0)*111320.0;}hw=Math.max(1,hw);int rise=(int)Math.round((1.0-Math.min(1.0,pd/hw))*rh);int ry=rb+rise;if(ry<=my){p.set(bx,ry,bz);setOwned(c, p,st.roof(),false);}}
-    private void placeRoofHipped(ChunkAccess c,BlockPos.MutableBlockPos p,int bx,int bz,int rb,int rh,int my,OsmStructureIndex.OsmStructure s,double lat,double lon,BuildingStyle st){double cl=(s.minLat+s.maxLat)/2.0,cln=(s.minLon+s.maxLon)/2.0;double hlt=Math.max(1,(s.maxLat-s.minLat)*111320.0/2.0);double hln=Math.max(1,(s.maxLon-s.minLon)*111320.0*Math.cos(Math.toRadians(cl))/2.0);double flt=Math.min(1,Math.abs(lat-cl)*111320.0/hlt);double fln=Math.min(1,Math.abs(lon-cln)*111320.0*Math.cos(Math.toRadians(lat))/hln);int rise=(int)Math.round((1.0-Math.min(flt,fln))*rh);int ry=rb+rise;if(ry<=my){p.set(bx,ry,bz);setOwned(c, p,st.roof(),false);}}
-    private void placeRoofDome(ChunkAccess c,BlockPos.MutableBlockPos p,int bx,int bz,int rb,int rh,int my,OsmStructureIndex.OsmStructure s,double lat,double lon,BuildingStyle st){double cl=(s.minLat+s.maxLat)/2.0,cln=(s.minLon+s.maxLon)/2.0;double R=Math.max(1,Math.min((s.maxLat-s.minLat)*111320.0,(s.maxLon-s.minLon)*111320.0*Math.cos(Math.toRadians(cl)))/2.0);double dL=(lat-cl)*111320.0,dN=(lon-cln)*111320.0*Math.cos(Math.toRadians(lat));double r=Math.sqrt(dL*dL+dN*dN);if(r>R)return;int rise=(int)Math.round(Math.sqrt(Math.max(0,1.0-(r*r)/(R*R)))*rh);int ry=rb+rise;if(ry<=my){p.set(bx,ry,bz);setOwned(c, p,st.roof(),false);}}
-    private void placeRoofOnion(ChunkAccess c,BlockPos.MutableBlockPos p,int bx,int bz,int rb,int rh,int my,OsmStructureIndex.OsmStructure s,double lat,double lon,BuildingStyle st){double cl=(s.minLat+s.maxLat)/2.0,cln=(s.minLon+s.maxLon)/2.0;double R=Math.max(1,Math.min((s.maxLat-s.minLat)*111320.0,(s.maxLon-s.minLon)*111320.0*Math.cos(Math.toRadians(cl)))/2.0);double dL=(lat-cl)*111320.0,dN=(lon-cln)*111320.0*Math.cos(Math.toRadians(lat));double r=Math.sqrt(dL*dL+dN*dN);if(r>R)return;int rise=(int)Math.round(Math.sin((r/R)*Math.PI)*rh);int ry=rb+rise;if(ry<=my){p.set(bx,ry,bz);setOwned(c, p,st.roof(),false);}}
-    private void placeRoofMansard(ChunkAccess c,BlockPos.MutableBlockPos p,int bx,int bz,int rb,int rh,int my,OsmStructureIndex.OsmStructure s,double lat,double lon,BuildingStyle st){double ed=edgeDistMeters(lat,lon,s);double mi=Math.max(1,maxInsetMeters(s));double fr=ed/mi;int rise=fr>=0.4?rh:(int)Math.round((fr/0.4)*rh);int ry=rb+rise;if(ry<=my){p.set(bx,ry,bz);setOwned(c, p,st.roof(),false);}}
+    private void placeRoofSkillion(ChunkAccess c,BlockPos.MutableBlockPos p,int bx,int bz,int rb,int rh,int my,OsmStructureIndex.OsmStructure s,double lat,double lon,BuildingStyle st){
+        double cl=(s.minLat+s.maxLat)/2.0;
+        double cln=(s.minLon+s.maxLon)/2.0;
+        double cos=Math.max(0.1,Math.cos(Math.toRadians(cl)));
+        double spanLatM=Math.max(1.0,(s.maxLat-s.minLat)*111320.0);
+        double spanLonM=Math.max(1.0,(s.maxLon-s.minLon)*111320.0*cos);
+        // OSM roof:direction points DOWN the slope (compass degrees clockwise from North).
+        // When unset (0), slope across the shorter building dimension.
+        double dirRad;
+        if(s.roofDirection>0.0){
+            dirRad=Math.toRadians(s.roofDirection);
+        }else{
+            dirRad=(spanLatM>=spanLonM)?Math.toRadians(90.0):0.0;
+        }
+        double ux=Math.sin(dirRad); // East
+        double uz=Math.cos(dirRad); // North
+        double halfSpan=Math.max(1.0,0.5*(Math.abs(ux)*spanLonM+Math.abs(uz)*spanLatM));
+        double dEast=(lon-cln)*111320.0*cos;
+        double dNorth=(lat-cl)*111320.0;
+        // High at the back (-u), low at the front (+u)
+        double proj=(dEast*ux+dNorth*uz)/halfSpan; // [-1 .. +1]
+        double frac=Math.max(0.0,Math.min(1.0,0.5*(1.0-proj)));
+        int effRh=Math.max(2,Math.min(rh,Math.max(2,(int)Math.round(halfSpan*0.6))));
+        int rise=(int)Math.round(frac*effRh);
+        boolean sideWall=rise>0&&edgeDistMeters(lat,lon,s)<WALL_THICKNESS_M;
+        placePitchedRoofColumn(c,p,bx,bz,rb,rise,my,st,sideWall);
+    }
+
+    private void placePitchedRoofColumn(ChunkAccess c,BlockPos.MutableBlockPos p,int bx,int bz,int rb,int rise,int my,BuildingStyle st,boolean gableWall){
+        int ry=rb+Math.max(0,rise);
+        if(rb<=my){
+            p.set(bx,rb,bz);
+            setOwned(c, p,rise<=0?st.roof():(gableWall?st.wall():st.ceiling()),false);}
+        if(gableWall){
+            for(int y=rb+1;y<ry&&y<=my;y++){p.set(bx,y,bz);setOwned(c, p,st.wall(),false);}
+        }else if(rise>=2&&ry-1>=rb&&ry-1<=my){
+            p.set(bx,ry-1,bz);setOwned(c, p,st.roof(),false);
+        }
+        if(ry<=my){p.set(bx,ry,bz);setOwned(c, p,st.roof(),false);}}
+    private void placeRoofPyramidal(ChunkAccess c,BlockPos.MutableBlockPos p,int bx,int bz,int rb,int rh,int my,OsmStructureIndex.OsmStructure s,double lat,double lon,BuildingStyle st){double ed=edgeDistMeters(lat,lon,s);double mi=Math.max(1,maxInsetMeters(s));int rise=(int)Math.round(Math.min(1.0,ed/mi)*rh);placePitchedRoofColumn(c,p,bx,bz,rb,rise,my,st,false);}
+    private void placeRoofGabled(ChunkAccess c,BlockPos.MutableBlockPos p,int bx,int bz,int rb,int rh,int my,OsmStructureIndex.OsmStructure s,double lat,double lon,BuildingStyle st){double cl=(s.minLat+s.maxLat)/2.0;double ls=(s.maxLat-s.minLat)*111320.0;double ls2=(s.maxLon-s.minLon)*111320.0*Math.cos(Math.toRadians(cl));double hw,pd;if(ls>=ls2){hw=ls2/2.0;pd=Math.abs(lon-(s.minLon+s.maxLon)/2.0)*111320.0*Math.cos(Math.toRadians(lat));}else{hw=ls/2.0;pd=Math.abs(lat-(s.minLat+s.maxLat)/2.0)*111320.0;}hw=Math.max(1,hw);int rise=(int)Math.round((1.0-Math.min(1.0,pd/hw))*rh);boolean gableWall=rise>0&&edgeDistMeters(lat,lon,s)<WALL_THICKNESS_M;placePitchedRoofColumn(c,p,bx,bz,rb,rise,my,st,gableWall);}
+    private void placeRoofHipped(ChunkAccess c,BlockPos.MutableBlockPos p,int bx,int bz,int rb,int rh,int my,OsmStructureIndex.OsmStructure s,double lat,double lon,BuildingStyle st){double cl=(s.minLat+s.maxLat)/2.0,cln=(s.minLon+s.maxLon)/2.0;double hlt=Math.max(1,(s.maxLat-s.minLat)*111320.0/2.0);double hln=Math.max(1,(s.maxLon-s.minLon)*111320.0*Math.cos(Math.toRadians(cl))/2.0);double flt=Math.min(1,Math.abs(lat-cl)*111320.0/hlt);double fln=Math.min(1,Math.abs(lon-cln)*111320.0*Math.cos(Math.toRadians(lat))/hln);int rise=(int)Math.round((1.0-Math.min(flt,fln))*rh);placePitchedRoofColumn(c,p,bx,bz,rb,rise,my,st,false);}
+    private void placeRoofDome(ChunkAccess c,BlockPos.MutableBlockPos p,int bx,int bz,int rb,int rh,int my,OsmStructureIndex.OsmStructure s,double lat,double lon,BuildingStyle st){double cl=(s.minLat+s.maxLat)/2.0,cln=(s.minLon+s.maxLon)/2.0;double R=Math.max(1,Math.min((s.maxLat-s.minLat)*111320.0,(s.maxLon-s.minLon)*111320.0*Math.cos(Math.toRadians(cl)))/2.0);double dL=(lat-cl)*111320.0,dN=(lon-cln)*111320.0*Math.cos(Math.toRadians(lat));double r=Math.sqrt(dL*dL+dN*dN);int rise=r>R?0:(int)Math.round(Math.sqrt(Math.max(0,1.0-(r*r)/(R*R)))*rh);placePitchedRoofColumn(c,p,bx,bz,rb,rise,my,st,false);}
+    private void placeRoofOnion(ChunkAccess c,BlockPos.MutableBlockPos p,int bx,int bz,int rb,int rh,int my,OsmStructureIndex.OsmStructure s,double lat,double lon,BuildingStyle st){double cl=(s.minLat+s.maxLat)/2.0,cln=(s.minLon+s.maxLon)/2.0;double R=Math.max(1,Math.min((s.maxLat-s.minLat)*111320.0,(s.maxLon-s.minLon)*111320.0*Math.cos(Math.toRadians(cl)))/2.0);double dL=(lat-cl)*111320.0,dN=(lon-cln)*111320.0*Math.cos(Math.toRadians(lat));double r=Math.sqrt(dL*dL+dN*dN);int rise=r>R?0:(int)Math.round(Math.sin((r/R)*Math.PI)*rh);placePitchedRoofColumn(c,p,bx,bz,rb,rise,my,st,false);}
+    private void placeRoofMansard(ChunkAccess c,BlockPos.MutableBlockPos p,int bx,int bz,int rb,int rh,int my,OsmStructureIndex.OsmStructure s,double lat,double lon,BuildingStyle st){double ed=edgeDistMeters(lat,lon,s);double mi=Math.max(1,maxInsetMeters(s));double fr=ed/mi;int rise=fr>=0.4?rh:(int)Math.round((fr/0.4)*rh);placePitchedRoofColumn(c,p,bx,bz,rb,rise,my,st,false);}
 
     // ================================================================
     // BRIDGE DISPATCHER
@@ -1465,8 +2313,8 @@ public boolean generateStructuresFromList(
 
         dfn=getAdjustedDistFromEnd(dfn,s,allBridges);
 
-        int maxRise=s.layer>0
-            ?s.layer*BRIDGE_HEIGHT:BRIDGE_HEIGHT;
+        int maxRise=OsmLayerRules
+            .effectiveBridgeLayer(s.layer)*BRIDGE_HEIGHT;
         int deckRise;
         // ── ENDPOINT ANCHORS (all bridges) ───────────────────
         // A way end sharing a node with another elevated bridge
@@ -1482,7 +2330,7 @@ public boolean generateStructuresFromList(
         //    ground as always.
         int[] anchors=connectorAnchors(s,allBridges);
         boolean aS=anchors[0]>=0,aE=anchors[1]>=0;
-        if(s.layer<=0&&(aS||aE)){
+        if(s.layer==0&&(aS||aE)){
             // unlayered connector: deck interpolates between
             // anchor heights (unanchored end ramps from ground)
             int rStart=Math.max(0,anchors[0]);
@@ -1553,8 +2401,10 @@ public boolean generateStructuresFromList(
                 if(b.distanceToLine(lat,lon)>bHw+1.5)
                     continue;
                 int bRise;
-                if(b.layer>0){
-                    bRise=b.layer*BRIDGE_HEIGHT;
+                if(b.layer!=0){
+                    bRise=OsmLayerRules
+                        .effectiveBridgeLayer(b.layer)
+                        *BRIDGE_HEIGHT;
                 }else{
                     // Unlayered crossing bridge may be a
                     // connector ramp — its deck here is the
@@ -1615,7 +2465,8 @@ public boolean generateStructuresFromList(
             dynamicPillarSpacing(totalLen);
         double archSpan=dynamicArchSpan(totalLen);
 
-        BridgeStructure bs=s.bridgeStructure;
+        BridgeStructure bs=resolveEffectiveBridgeStructure(
+            s,totalLen,hw,maxRise);
         switch(bs){
             case SUSPENSION->{
                 fillRampSolid(chunk,pos,bx,bz,sy,deckBase,
@@ -1668,6 +2519,57 @@ public boolean generateStructuresFromList(
             case CLAPPER->placeBridgeClapper(chunk,pos,bx,bz,sy,deckY,deckBase,dist,hw,totalLen,dfn,maxRise,deckRise,maxY,s,lat,lon);
             default->placeBridgeBeam(chunk,pos,bx,bz,sy,deckY,deckBase,dist,hw,totalLen,dfn,maxRise,deckRise,maxY,s,lat,lon,roads,railways,pillarSpacing,allBridges);}
         }finally{deckGuard.remove();crossingRises.remove();}}
+
+    /**
+     * Offline Type-3 structural inference for bridges lacking an explicit
+     * {@code bridge:structure=*} tag (default {@code BEAM}). Uses name cues,
+     * material/heritage tags, rail/footway class, span length, and width.
+     */
+    private BridgeStructure resolveEffectiveBridgeStructure(
+            OsmStructureIndex.OsmStructure s,
+            double totalLen, double hw, int maxRise) {
+        if (s.bridgeStructure != null && s.bridgeStructure != BridgeStructure.BEAM) {
+            return s.bridgeStructure;
+        }
+        String nm = s.name != null ? s.name.toLowerCase(java.util.Locale.ROOT) : "";
+        if (!nm.isEmpty()) {
+            if (nm.contains("suspension")) return BridgeStructure.SUSPENSION;
+            if (nm.contains("cable-stayed") || nm.contains("cable stayed")) return BridgeStructure.CABLE_STAYED;
+            if (nm.contains("viaduct")) return BridgeStructure.VIADUCT;
+            if (nm.contains("aqueduct")) return BridgeStructure.AQUEDUCT;
+            if (nm.contains("trestle")) return BridgeStructure.TRESTLE;
+            if (nm.contains("bascule") || nm.contains("drawbridge") || nm.contains("swing bridge") || nm.contains("lift bridge")) {
+                return BridgeStructure.MOVABLE;
+            }
+            if (nm.contains("covered bridge")) return BridgeStructure.COVERED;
+            if (nm.contains("arch")) return BridgeStructure.ARCH;
+        }
+        String mat = s.material != null ? s.material.toLowerCase(java.util.Locale.ROOT) : "";
+        String sub = s.subType != null ? s.subType.toLowerCase(java.util.Locale.ROOT) : "";
+        boolean isPed = "footway".equals(sub) || "cycleway".equals(sub)
+            || "path".equals(sub) || "pedestrian".equals(sub) || "steps".equals(sub);
+        if (isPed) {
+            if ("wood".equals(mat) || "timber".equals(mat)) return BridgeStructure.BOARDWALK;
+            if (("stone".equals(mat) || "brick".equals(mat)) && totalLen <= 18.0) return BridgeStructure.HUMPBACK;
+            return BridgeStructure.PEDESTRIAN;
+        }
+        if (("stone".equals(mat) || "brick".equals(mat) || "masonry".equals(mat))
+                || (s.startYear > 0 && s.startYear < 1900)) {
+            if (totalLen >= 90.0) return BridgeStructure.VIADUCT;
+            if (totalLen >= 16.0) return BridgeStructure.ARCH;
+        }
+        if (s.isRailBridge) {
+            if ("wood".equals(mat)) return BridgeStructure.TRESTLE;
+            if (totalLen >= 140.0) return BridgeStructure.VIADUCT;
+            if (totalLen >= 55.0) return BridgeStructure.TRUSS;
+            return BridgeStructure.BEAM;
+        }
+        if (totalLen >= 420.0 && hw >= 6.0) return BridgeStructure.SUSPENSION;
+        if (totalLen >= 240.0 && hw >= 5.0) return BridgeStructure.CABLE_STAYED;
+        if (totalLen >= 160.0 && maxRise >= BRIDGE_HEIGHT) return BridgeStructure.VIADUCT;
+        if ("steel".equals(mat) && totalLen >= 50.0) return BridgeStructure.TRUSS;
+        return BridgeStructure.BEAM;
+    }
 
     // ── CROSSING GUARD STATE ──────────────────────────────────
     // Deck bands (y ranges) of OTHER bridges crossing the column
@@ -1763,9 +2665,8 @@ public boolean generateStructuresFromList(
                 if(Math.abs(bn.lat-n.lat)<EPS
                         &&Math.abs(bn.lon-n.lon)<EPS){
                     best=Math.max(best,
-                        b.layer>0
-                            ?b.layer*BRIDGE_HEIGHT
-                            :BRIDGE_HEIGHT);
+                        OsmLayerRules.effectiveBridgeLayer(
+                            b.layer)*BRIDGE_HEIGHT);
                     break;}
         }
         return best;}
@@ -1790,14 +2691,14 @@ public boolean generateStructuresFromList(
     private void fillRampSolid(ChunkAccess chunk,BlockPos.MutableBlockPos pos,int bx,int bz,int sy,int deckBase,int deckRise,int maxRise){if(deckRise>0&&deckRise<maxRise)for(int y=sy;y<deckBase;y++){pos.set(bx,y,bz);BlockState e=chunk.getBlockState(pos);if(e.isAir())setOwned(chunk, pos,y<=0?Blocks.DEEPSLATE.defaultBlockState():Blocks.STONE.defaultBlockState(),false);}}
     private void placeStandardRailing(ChunkAccess chunk,BlockPos.MutableBlockPos pos,int bx,int bz,int sy,int deckY,int deckBase,int maxY,int deckRise,BlockState railingBlock,BlockState deckBlock){if(deckRise>=2){if(deckBase>sy&&deckBase<=maxY){pos.set(bx,deckBase,bz);setOwned(chunk, pos,deckBlock,false);}if(deckY<=maxY){pos.set(bx,deckY,bz);setOwned(chunk, pos,deckBlock,false);}if(deckY+1<=maxY){pos.set(bx,deckY+1,bz);setOwned(chunk, pos,railingBlock,false);}}else{pos.set(bx,sy,bz);setOwned(chunk, pos,SIDEWALK,false);clearSafe(chunk,pos,bx,bz,sy,1);}}
     private boolean isPillarBlocked(double lat,double lon,OsmStructureIndex.OsmStructure s,List<OsmStructureIndex.OsmStructure> roads,List<OsmStructureIndex.OsmStructure> railways){
-        for(OsmStructureIndex.OsmStructure road:roads){if(road.osmId==s.osmId)continue;if(road.distanceToLine(lat,lon)<=roadHW(road.subType,road.lanes)*config.roadWidthScale)return true;}
+        for(OsmStructureIndex.OsmStructure road:roads){if(road.osmId==s.osmId)continue;if(road.distanceToLine(lat,lon)<=roadHWFor(road)*config.roadWidthScale)return true;}
         for(OsmStructureIndex.OsmStructure rail:railways){if(rail.osmId==s.osmId)continue;if(rail.distanceToLine(lat,lon)<=2.5)return true;}
         // A pillar may not land on a LOWER crossing bridge's deck
         // (upper metro line's pillar punching through the lower
         // line at an interchange). Real engineering puts the pier
         // beside the lower deck; we simply skip that column — the
         // next spacing slot lands clear of the crossing.
-        int ownRise=s.layer>0?s.layer*BRIDGE_HEIGHT:BRIDGE_HEIGHT;
+        int ownRise=OsmLayerRules.effectiveBridgeLayer(s.layer)*BRIDGE_HEIGHT;
         for(int r:crossingRises.get())
             if(r<ownRise)return true;
         return false;}
@@ -2418,9 +3319,9 @@ public boolean generateStructuresFromList(
         double dfn=Math.min(
             distAlongLine(lat,lon,bridge,true),
             distAlongLine(lat,lon,bridge,false));
-        int maxRise=bridge.layer>0
-            ?bridge.layer*BRIDGE_HEIGHT
-            :BRIDGE_HEIGHT;
+        int maxRise=OsmLayerRules
+            .effectiveBridgeLayer(bridge.layer)
+            *BRIDGE_HEIGHT;
         int deckRise=computeDeckRise(
             dfn,totalLen,maxRise);
         if(deckRise==0)return BridgeInfluence.NONE;
@@ -2472,6 +3373,7 @@ public boolean generateStructuresFromList(
             ||s.is(Blocks.GLASS_PANE)
             ||s.is(Blocks.LIGHT_BLUE_STAINED_GLASS)
             ||s.is(Blocks.OAK_DOOR)
+            ||s.is(Blocks.DARK_OAK_DOOR)
             ||s.is(Blocks.IRON_DOOR)
             ||s.is(Blocks.SPRUCE_DOOR)
             ||s.is(Blocks.LANTERN)
@@ -2479,7 +3381,8 @@ public boolean generateStructuresFromList(
             ||s.is(Blocks.GLOWSTONE)
             ||s.is(Blocks.IRON_BARS)
             ||s.is(Blocks.SANDSTONE)
-            ||s.is(Blocks.RED_SANDSTONE);}
+            ||s.is(Blocks.RED_SANDSTONE)
+            ||(s.getBlock() instanceof StairBlock);}
 
     private boolean isBridgeDeckBlock(BlockState s){
         return s.is(Blocks.SMOOTH_STONE)
@@ -2503,15 +3406,82 @@ public boolean generateStructuresFromList(
             ||s.is(Blocks.RAIL)
             ||s.is(Blocks.RED_CONCRETE);}
 
+    private boolean isInsideAboveGroundBuilding(
+            double lat,double lon){
+        List<OsmStructureIndex.OsmStructure> blds=
+            activeChunkBuildings.get();
+        if(blds==null||blds.isEmpty())return false;
+        for(OsmStructureIndex.OsmStructure b:blds)
+            if(b.containsPoint(lat,lon))
+                return true;
+        return false;}
+
+    /**
+     * True when {@code (lat, lon)} is inside at least one above-ground building AND every
+     * enclosing building is a transportation hall ({@code train_station}, {@code station}, etc.)
+     * or open {@code building=roof} canopy.
+     */
+    private boolean isOnlyInsideStationOrCanopy(
+            double lat, double lon) {
+        List<OsmStructureIndex.OsmStructure> blds = activeChunkBuildings.get();
+        if (blds == null || blds.isEmpty()) return false;
+        boolean any = false;
+        for (OsmStructureIndex.OsmStructure b : blds) {
+            if (!b.containsPoint(lat, lon)) continue;
+            any = true;
+            if (!isTransportationBuilding(b) && !"roof".equalsIgnoreCase(b.subType)) {
+                return false;
+            }
+        }
+        return any;
+    }
+
+    private boolean isBlockedBySolidBuildingAt(
+            ChunkAccess chunk,
+            BlockPos.MutableBlockPos pos,
+            int bx, int bz, int surfaceY,
+            double lat, double lon) {
+        if (isOnlyInsideStationOrCanopy(lat, lon)) {
+            for (int dy = 1; dy <= 2; dy++) {
+                pos.set(bx, surfaceY + dy, bz);
+                BlockState st = chunk.getBlockState(pos);
+                if (isBuildingBlock(st) && !isBridgeDeckBlock(st)) {
+                    // Note: if flatGroundY == surfaceY + 1, dy == 1 is the concourse floor slab
+                    // while dy == 2..4 are open AIR! Only block if dy == 2 is ALSO solid wall!
+                    if (dy == 1) {
+                        pos.set(bx, surfaceY + 2, bz);
+                        if (chunk.getBlockState(pos).isAir()) continue;
+                    }
+                    return true;
+                }
+            }
+            return false;
+        }
+        return isInsideAboveGroundBuilding(lat, lon) || hasBuildingAbove(chunk, pos, bx, bz, surfaceY);
+    }
+
     private boolean hasBuildingAbove(ChunkAccess chunk,
             BlockPos.MutableBlockPos pos,
             int bx,int bz,int surfaceY){
+        // Direct wall/window/brick/terracotta/door check in lower
+        // ground-floor band (excludes generic stone/plank slabs
+        // that bridges also use).
         for(int y=0;y<=3;y++){
             pos.set(bx,surfaceY+y,bz);
             BlockState s=chunk.getBlockState(pos);
             if(isBuildingBlock(s)
                     &&!isBridgeDeckBlock(s))
                 return true;}
+        // Hollow ground-floor interior check (Radcliffe Camera bug):
+        // stone/plank buildings place a floor slab at surfaceY,
+        // hollow AIR at surfaceY+1..surfaceY+4, and an upper floor
+        // or roof slab at surfaceY+FLOOR_HEIGHT (surfaceY+5).
+        pos.set(bx,surfaceY,bz);
+        BlockState floor=chunk.getBlockState(pos);
+        if(isBuildingBlock(floor)){
+            pos.set(bx,surfaceY+FLOOR_HEIGHT,bz);
+            BlockState ceiling=chunk.getBlockState(pos);
+            if(isBuildingBlock(ceiling))return true;}
         return false;}
 
     // ================================================================
@@ -2538,8 +3508,68 @@ public boolean generateStructuresFromList(
             (int)(distFromNearest/segM)));}
 
     // ================================================================
-    // ROAD / RAILWAY / TUNNEL
+    // ROAD / RAILWAY / TUNNEL / PASSAGE
     // ================================================================
+
+    /**
+     * Carves a ground-level vaulted archway through a building for
+     * {@code tunnel=building_passage} / {@code covered=yes}.
+     * Checks actual {@code bridges} coverage instead of skipping
+     * {@code isBridgeDeckBlock}, so {@code polished_andesite} corner
+     * pillars and {@code oak_planks} / {@code smooth_stone} walls open
+     * cleanly while real bridges overhead stay protected.
+     */
+    private void carveBuildingPassage(ChunkAccess chunk,
+            BlockPos.MutableBlockPos pos,
+            int bx,int bz,int sy,
+            double dist,double hw,
+            List<OsmStructureIndex.OsmStructure> bridges,
+            double lat,double lon){
+        int maxY=chunk.getMaxBuildHeight()-2;
+        boolean bridgeOverhead=
+            isUnderBridgeZone(lat,lon,bridges);
+        boolean archShoulder=hw>=1.8&&dist>hw-0.45;
+        int topCarve=archShoulder?sy+3:sy+4;
+        for(int y=sy+1;y<=Math.min(maxY,topCarve);y++){
+            pos.set(bx,y,bz);
+            BlockState bs=chunk.getBlockState(pos);
+            if(bs.isAir())continue;
+            if(bridgeOverhead&&isBridgeDeckBlock(bs))
+                continue;
+            setOwned(chunk,pos,AIR,false);}}
+
+    private void applyAvalancheGalleryIfNeeded(
+            ChunkAccess chunk,
+            BlockPos.MutableBlockPos pos,
+            int bx,int bz,int sy,
+            OsmStructureIndex.OsmStructure s,
+            double lat,double lon,
+            double innerHW,boolean isRail){
+        if(s.tunnelShape!=TunnelShape.AVALANCHE_GALLERY)
+            return;
+        double dist=s.distanceToLine(lat,lon);
+        if(dist>innerHW+1.2)return;
+        double signedDist=
+            signedDistanceToNearestSegmentMeters(
+                s,lat,lon);
+        int axial=(int)Math.round(
+            distAlongLine(lat,lon,s,true));
+        // Probe terrain 6 m to each side to orient the solid
+        // retaining wall toward the upslope mountain face.
+        double angRad=Math.toRadians(
+            nearestSegmentAngleDeg(s,lat,lon));
+        double nLat=-Math.cos(angRad)*(6.0/111320.0);
+        double nLon=Math.sin(angRad)*(6.0/(111320.0
+            *Math.max(0.2,Math.cos(Math.toRadians(lat)))));
+        double ePos=tdf.getElevationInterpolated(
+            lat+nLat,lon+nLon);
+        double eNeg=tdf.getElevationInterpolated(
+            lat-nLat,lon-nLon);
+        boolean upslopePositive=ePos>=eNeg;
+        SurfaceCovers.placeAvalancheGalleryOverlay(
+            osmColumnWriter(chunk,pos,bx,bz),
+            dist,signedDist,innerHW,axial,sy,
+            upslopePositive,isRail);}
 
     private void placeRoadNearest(ChunkAccess chunk,
             BlockPos.MutableBlockPos pos,
@@ -2548,70 +3578,154 @@ public boolean generateStructuresFromList(
             List<OsmStructureIndex.OsmStructure> bridges,
             double lat,double lon){
         if(roads.isEmpty())return;
-        if(hasBuildingAbove(chunk,pos,bx,bz,sy))return;
-        OsmStructureIndex.OsmStructure nearest=null;
-        double nearestDist=Double.MAX_VALUE;
+        boolean buildingAbove=
+            isInsideAboveGroundBuilding(lat,lon)
+            ||hasBuildingAbove(chunk,pos,bx,bz,sy);
+
+        // Key:layer + highway overlap rule:
+        // 1. Buried tunnels (tunnel/covered/underground) never
+        //    paint the surface.
+        // 2. Under a building, only tunnel=building_passage /
+        //    avalanche_protector ways may carve a ground archway.
+        // 3. Pick among ways whose carriageway ACTUALLY covers
+        //    (lat,lon), ranked by OsmLayerRules.surfaceRoadRank.
+        OsmStructureIndex.OsmStructure best=null;
+        double bestDist=Double.MAX_VALUE;
+        int bestRank=Integer.MIN_VALUE;
+
+        OsmStructureIndex.OsmStructure bestSw=null;
+        double bestSwDist=Double.MAX_VALUE;
+
         for(OsmStructureIndex.OsmStructure r:roads){
+            if(r.indoorUpperLevel
+                    ||isStepsWay(r))continue;
+            if(buildingAbove&&!r.buildingPassage)continue;
+            boolean isFoot=r.type==OsmStructureIndex
+                    .StructureType.FOOTWAY
+                ||r.type==OsmStructureIndex
+                    .StructureType.CYCLEWAY;
+            double baseFootHW=r.buildingPassage
+                ?Math.max(1.5,r.explicitWidth>0
+                    ?Math.min(r.explicitWidth/2.0,4.0):1.5)
+                :1.0;
+            double hw=isFoot
+                ?baseFootHW*config.roadWidthScale
+                :roadHWFor(r)*config.roadWidthScale;
+            if(r.tunnelShape
+                    ==TunnelShape.AVALANCHE_GALLERY)
+                hw+=1.1;
             double d=r.distanceToLine(lat,lon);
-            if(d<nearestDist){
-                nearestDist=d;nearest=r;}}
-        if(nearest==null)return;
-        boolean underBridge=false;
-        for(OsmStructureIndex.OsmStructure bridge:
-                bridges){
-            BridgeInfluence inf=getBridgeInfluence(
-                bridge,lat,lon,nearest.osmId,
-                config.roadWidthScale);
-            switch(inf){
-                case OWN_WAY,RAMP->{return;}
-                case UNDER->underBridge=true;
-                case NONE->{}}}
-        if(nearest.type==OsmStructureIndex
-                .StructureType.FOOTWAY
-            ||nearest.type==OsmStructureIndex
-                .StructureType.CYCLEWAY){
-            if(nearestDist<=1.0*config.roadWidthScale)
+            // DIAGNOSTIC (level=0 footpaths): log once per way when a column is within reach.
+            if(d<=hw&&r.type==OsmStructureIndex.StructureType.FOOTWAY
+                    &&r.levelTag!=null&&r.levelTag.trim().equals("0")
+                    &&LEVEL0_DIAG_LOGGED.add(r.osmId)){
+                LOGGER.info("[level0-diag] osmId={} d={} hw={} rank={} bestRank={} buildingAbove={} layer={} hasLayerContext={}",
+                    r.osmId,d,hw,OsmLayerRules.surfaceRoadRank(r.type,r.subType,r.layer,r.hasValidLayerContext),
+                    bestRank,buildingAbove,r.layer,r.hasValidLayerContext);
+            }
+            if(d<=hw){
+                int rank=OsmLayerRules.surfaceRoadRank(
+                    r.type,r.subType,
+                    r.layer,r.hasValidLayerContext);
+                if(rank>bestRank
+                        ||(rank==bestRank&&d<bestDist)){
+                    bestRank=rank;
+                    bestDist=d;
+                    best=r;}}
+            else if(!isFoot&&!buildingAbove
+                    &&hasSW(r.subType)&&d<=hw+1.5
+                    &&d<bestSwDist){
+                bestSwDist=d;
+                bestSw=r;}}
+
+        if(best!=null){
+            activeStructure.set(best);
+            for(OsmStructureIndex.OsmStructure bridge:
+                    bridges){
+                BridgeInfluence inf=getBridgeInfluence(
+                    bridge,lat,lon,best.osmId,
+                    config.roadWidthScale);
+                switch(inf){
+                    case OWN_WAY,RAMP->{return;}
+                    case UNDER,NONE->{}}}
+            if(best.type==OsmStructureIndex
+                    .StructureType.FOOTWAY
+                ||best.type==OsmStructureIndex
+                    .StructureType.CYCLEWAY){
                 placeFootway(chunk,pos,bx,bz,sy,
-                    nearest,lat,lon);
+                    best,bridges,lat,lon);
+                return;}
+            double hw=roadHWFor(best)
+                *config.roadWidthScale;
+            if(bestDist<=hw){
+                BlockState roadOverride = OsmBlockMappingRegistry.resolveTagOverride(
+                    OsmBlockMappingRegistry.ROLE_ROAD_SURFACE, best.rawTags);
+                pos.set(bx,sy,bz);
+                setOwned(chunk, pos,
+                    roadOverride != null ? roadOverride
+                        : roadSurf(best.subType, best.surface),false);
+                if(best.buildingPassage
+                        &&best.tunnelShape
+                        !=TunnelShape.AVALANCHE_GALLERY)
+                    carveBuildingPassage(
+                        chunk,pos,bx,bz,sy,
+                        bestDist,hw,bridges,lat,lon);
+                else clearSafe(chunk,pos,bx,bz,sy,1);
+                if(roadOverride==null
+                        &&config.buildingDetail>=2
+                        &&isMain(best.subType)
+                        &&markingsExistNow()){
+                    if(bestDist<0.3){
+                        pos.set(bx,sy,bz);
+                        setOwned(chunk, pos,
+                            ROAD_MARKING_YELLOW,false);}
+                    else if(Math.abs(bestDist-hw)<0.4){
+                        pos.set(bx,sy,bz);
+                        setOwned(chunk, pos,
+                            ROAD_MARKING_WHITE,false);}}}
+            applyAvalancheGalleryIfNeeded(
+                chunk,pos,bx,bz,sy,best,
+                lat,lon,hw,false);
             return;}
-        double hw=roadHWFor(nearest)
-            *config.roadWidthScale;
-        if(nearestDist>hw+1.5)return;
-        if(nearestDist<=hw){
-            pos.set(bx,sy,bz);
-            setOwned(chunk, pos,
-                roadSurf(nearest.subType,
-                    nearest.surface),false);
-            clearSafe(chunk,pos,bx,bz,sy,1);
-            if(config.buildingDetail>=2
-                    &&isMain(nearest.subType)
-                    &&markingsExistNow()){
-                if(nearestDist<0.3){
-                    pos.set(bx,sy,bz);
-                    setOwned(chunk, pos,
-                        ROAD_MARKING_YELLOW,false);}
-                else if(Math.abs(nearestDist-hw)<0.4){
-                    pos.set(bx,sy,bz);
-                    setOwned(chunk, pos,
-                        ROAD_MARKING_WHITE,false);}}}
-        else if(hasSW(nearest.subType)
-                &&!underBridge){
-            pos.set(bx,sy,bz);
-            setOwned(chunk, pos,SIDEWALK,false);
-            clearSafe(chunk,pos,bx,bz,sy,1);}}
+
+        if(bestSw!=null){
+            activeStructure.set(bestSw);
+            boolean underBridge=false;
+            for(OsmStructureIndex.OsmStructure bridge:
+                    bridges){
+                BridgeInfluence inf=getBridgeInfluence(
+                    bridge,lat,lon,bestSw.osmId,
+                    config.roadWidthScale);
+                switch(inf){
+                    case OWN_WAY,RAMP->{return;}
+                    case UNDER->underBridge=true;
+                    case NONE->{}}}
+            if(!underBridge){
+                pos.set(bx,sy,bz);
+                setOwned(chunk, pos,SIDEWALK,false);
+                clearSafe(chunk,pos,bx,bz,sy,1);}}}
 
     private void placeRailway(ChunkAccess chunk,
             BlockPos.MutableBlockPos pos,
             int bx,int bz,int sy,
             OsmStructureIndex.OsmStructure s,
             List<OsmStructureIndex.OsmStructure> bridges,
+            List<OsmStructureIndex.OsmStructure>
+                surfaceWays,
+            boolean waterAbove,
             double lat,double lon){
-        if(s.tunnel||s.layer<0){
-            placeTunnel(chunk,pos,bx,bz,sy,s,lat,lon);
-            return;}
+        if(s.indoorUpperLevel)return;
+        double limit=s.tunnelShape
+            ==TunnelShape.AVALANCHE_GALLERY?3.6:2.5;
         double dist=s.distanceToLine(lat,lon);
-        if(dist>2.5)return;
-        if(hasBuildingAbove(chunk,pos,bx,bz,sy))return;
+        if(dist>limit)return;
+        boolean inStationShed=isOnlyInsideStationOrCanopy(lat,lon);
+        if(!s.buildingPassage
+                &&(inStationShed
+                    ?isBlockedBySolidBuildingAt(chunk,pos,bx,bz,sy,lat,lon)
+                    :(isInsideAboveGroundBuilding(lat,lon)
+                        ||hasBuildingAbove(chunk,pos,bx,bz,sy))))
+            return;
         for(OsmStructureIndex.OsmStructure bridge:
                 bridges){
             BridgeInfluence inf=getBridgeInfluence(
@@ -2620,74 +3734,186 @@ public boolean generateStructuresFromList(
             switch(inf){
                 case OWN_WAY,RAMP->{return;}
                 default->{}}}
-        pos.set(bx,sy,bz);
-        setOwned(chunk, pos,ROAD_GRAVEL,false);
-        if(dist<0.8){
-            pos.set(bx,sy+1,bz);
-            setOwned(chunk, pos,RAIL,false);}
-        else clearSafe(chunk,pos,bx,bz,sy,1);}
-
-    private void placeTunnel(ChunkAccess chunk,
-            BlockPos.MutableBlockPos pos,
-            int bx,int bz,int sy,
-            OsmStructureIndex.OsmStructure s,
-            double lat,double lon){
-        double dist=s.distanceToLine(lat,lon);
-        if(dist>TUNNEL_HALF_WIDTH+1)return;
-        int minBuild=chunk.getMinBuildHeight();
-        int maxY=chunk.getMaxBuildHeight()-2;
-        int tTopY=sy-TUNNEL_DEPTH;
-        int tBotY=tTopY-TUNNEL_HEIGHT;
-        if(tTopY>maxY||tBotY<minBuild)return;
-        if(dist>TUNNEL_HALF_WIDTH-0.5){
-            for(int y=tBotY;y<=tTopY;y++){
-                if(y<minBuild||y>maxY)continue;
-                pos.set(bx,y,bz);
-                setOwned(chunk, pos,
-                    TUNNEL_WALL,false);}
-        }else{
-            if(tTopY>=minBuild&&tTopY<=maxY){
-                pos.set(bx,tTopY,bz);
-                setOwned(chunk, pos,
-                    TUNNEL_CEILING,false);}
-            if(tBotY>=minBuild&&tBotY<=maxY){
-                pos.set(bx,tBotY,bz);
-                setOwned(chunk, pos,
-                    TUNNEL_FLOOR,false);}
-            for(int y=tBotY+1;y<tTopY;y++){
-                if(y<minBuild||y>maxY)continue;
-                pos.set(bx,y,bz);
-                setOwned(chunk, pos,AIR,false);}
+        if(dist<=2.5){
+            pos.set(bx,sy,bz);
+            setOwned(chunk, pos,ROAD_GRAVEL,false);
+            if(s.buildingPassage
+                    &&s.tunnelShape
+                    !=TunnelShape.AVALANCHE_GALLERY)
+                carveBuildingPassage(chunk,pos,bx,bz,sy,
+                    dist,2.5,bridges,lat,lon);
+            else if(inStationShed){
+                int maxY=chunk.getMaxBuildHeight()-2;
+                for(int dy=1;dy<=4&&sy+dy<=maxY;dy++){
+                    pos.set(bx,sy+dy,bz);
+                    if(!chunk.getBlockState(pos).isAir())
+                        setOwned(chunk,pos,AIR,false);}}
             if(dist<0.8){
-                int rY=tBotY+1;
-                if(rY>=minBuild&&rY<=maxY){
-                    pos.set(bx,rY,bz);
-                    setOwned(chunk, pos,
-                        ROAD_GRAVEL,false);rY++;}
-                if(rY<=maxY){
-                    pos.set(bx,rY,bz);
-                    setOwned(chunk, pos,
-                        RAIL,false);}}
-            int bh=TerraDensityFunctions
-                .blockHash(bx,bz);
-            if(bh%8==0){
-                int lY=tTopY-1;
-                if(lY>=minBuild&&lY<=maxY){
-                    pos.set(bx,lY,bz);
-                    if(chunk.getBlockState(pos).isAir())
-                        setOwned(chunk, pos,
-                            TUNNEL_LIGHT,false);}}
-            if(bh%6==0&&dist>0.8
-                    &&dist<TUNNEL_HALF_WIDTH-0.5)
-                for(int y=tBotY+1;y<tTopY;y++){
-                    if(y<minBuild||y>maxY)continue;
-                    pos.set(bx,y,bz);
-                    setOwned(chunk, pos,
-                        TUNNEL_SUPPORT,false);}}}
+                pos.set(bx,sy+1,bz);
+                setOwned(chunk, pos,RAIL,false);}
+            else if(!s.buildingPassage)
+                clearSafe(chunk,pos,bx,bz,sy,1);}
+        applyAvalancheGalleryIfNeeded(
+            chunk,pos,bx,bz,sy,s,lat,lon,2.5,true);}
+
+    // ── BUILDING STAIR PLAN CACHE ─────────────────────────────────────────
+    private static final int[] NO_BUILDING_STAIR_PLAN = new int[]{Integer.MIN_VALUE};
+    private final java.util.concurrent.ConcurrentHashMap<Long, int[]> buildingStairPlanCache =
+        new java.util.concurrent.ConcurrentHashMap<>();
+    private final java.util.concurrent.ConcurrentHashMap<Long, int[]> buildingPlanYCache =
+        new java.util.concurrent.ConcurrentHashMap<>();
+
+
+    /** Chunk-invariant cache key even for Microsoft/VIDA/Overture structures where osmId == 0L. */
+    private static long structureCacheKey(OsmStructureIndex.OsmStructure s) {
+        if (s == null) return 0L;
+        if (s.osmId != 0L) return s.osmId;
+        long h = 0xcbf29ce484222325L;
+        h = (h ^ Math.round(s.minLat * 1_000_000.0)) * 0x100000001b3L;
+        h = (h ^ Math.round(s.maxLat * 1_000_000.0)) * 0x100000001b3L;
+        h = (h ^ Math.round(s.minLon * 1_000_000.0)) * 0x100000001b3L;
+        h = (h ^ Math.round(s.maxLon * 1_000_000.0)) * 0x100000001b3L;
+        h = (h ^ (s.nodes != null ? s.nodes.length : 0)) * 0x100000001b3L;
+        return h == 0L ? -1L : h;
+    }
+
+
+
+    private SurfaceCovers.ColumnWriter osmColumnWriter(
+            ChunkAccess chunk,
+            BlockPos.MutableBlockPos pos,
+            int bx,int bz){
+        return new SurfaceCovers.ColumnWriter(){
+            @Override public void set(int y,BlockState st){
+                pos.set(bx,y,bz);
+                setOwned(chunk,pos,st,false);}
+            @Override public BlockState get(int y){
+                pos.set(bx,y,bz);
+                return chunk.getBlockState(pos);}
+            @Override public int minY(){
+                return chunk.getMinBuildHeight();}
+            @Override public int maxY(){
+                return chunk.getMaxBuildHeight();}};
+    }
+
+
+
+
+
+
+
+
+
+
+
+    private static boolean isStepsWay(
+            OsmStructureIndex.OsmStructure s){
+        return s!=null&&s.subType!=null
+            &&"steps".equalsIgnoreCase(s.subType.trim());}
+
+
+
+    private boolean touchesMatchingSurfaceWay(
+            OsmStructureIndex.OsmNode n,
+            OsmStructureIndex.OsmStructure self,
+            List<OsmStructureIndex.OsmStructure>
+                surfaceWays){
+        if(n==null||surfaceWays==null)return false;
+        boolean selfRail=self.type==OsmStructureIndex
+            .StructureType.RAILWAY;
+        boolean selfFoot=self.type==OsmStructureIndex
+                .StructureType.FOOTWAY
+            ||self.type==OsmStructureIndex
+                .StructureType.CYCLEWAY;
+        final double EPS=4e-6;
+        for(OsmStructureIndex.OsmStructure w:surfaceWays){
+            if(w.osmId==self.osmId)continue;
+            if(selfRail){
+                boolean ok=w.type==OsmStructureIndex
+                        .StructureType.RAILWAY
+                    ||(w.type==OsmStructureIndex
+                        .StructureType.BRIDGE
+                        &&w.isRailBridge);
+                if(!ok)continue;
+            }else if(!selfFoot){
+                boolean ok=w.type==OsmStructureIndex
+                        .StructureType.ROAD
+                    ||(w.type==OsmStructureIndex
+                        .StructureType.BRIDGE
+                        &&!w.isRailBridge);
+                if(!ok)continue;
+            }else{
+                boolean ok=w.type==OsmStructureIndex
+                        .StructureType.FOOTWAY
+                    ||w.type==OsmStructureIndex
+                        .StructureType.CYCLEWAY
+                    ||w.type==OsmStructureIndex
+                        .StructureType.ROAD;
+                if(!ok)continue;
+            }
+            if(n.lat<w.minLat-EPS||n.lat>w.maxLat+EPS
+                ||n.lon<w.minLon-EPS||n.lon>w.maxLon+EPS)
+                continue;
+            for(OsmStructureIndex.OsmNode wn:w.nodes)
+                if(Math.abs(wn.lat-n.lat)<EPS
+                        &&Math.abs(wn.lon-n.lon)<EPS)
+                    return true;}
+        return false;}
+
+
+
+
+
 
     // ================================================================
     // SINGLE BLOCK API
     // ================================================================
+
+    /**
+     * Canonical pass ordering for live single-block / async structure placement
+     * (StructureTickHandler), matching generateStructuresFromList pass precedence:
+     *  0: Piers & Bridges
+     *  1: Buried Tunnels
+     *  2: Building outer hulls
+     *  3: Building parts sorted ascending by (minHeightBlocks, totalTopBlocks, osmId)
+     *  4: Surface Roads, Footways & Cycleways
+     *  5: Surface Railways
+     *  6: Ground-cover areas (parks, gardens, parking, forests, meadows, runways)
+     *  7: Built basins, landmarks, platforms & barriers (pools, fountains/monuments/statues, walls, fences)
+     *  8: Trees & Tree rows
+     *  9: Street lamps & Node furniture (switches, benches, bus stops, bollards)
+     */
+    public void sortStructuresForPlacement(List<OsmStructureIndex.OsmStructure> list) {
+        if (list == null || list.size() <= 1) return;
+        list.sort(Comparator
+            .comparingInt(OsmStructureGenerator::singleBlockPassRank)
+            .thenComparingInt((OsmStructureIndex.OsmStructure s) ->
+                s.type == OsmStructureIndex.StructureType.BUILDING_PART
+                    ? s.minHeightBlocks() : 0)
+            .thenComparingInt((OsmStructureIndex.OsmStructure s) ->
+                s.type == OsmStructureIndex.StructureType.BUILDING_PART
+                    ? (resolveWallHeight(s) + s.roofHeightBlocks()) : 0)
+            .thenComparingLong(s -> s.osmId));
+    }
+
+    private static int singleBlockPassRank(OsmStructureIndex.OsmStructure s) {
+        if (s.tunnel || s.underground) {
+            return 1;
+        }
+        return switch (s.type) {
+            case PIER, BRIDGE -> 0;
+            case BUILDING -> 2;
+            case BUILDING_PART -> 3;
+            case ROAD, FOOTWAY, CYCLEWAY -> 4;
+            case RAILWAY -> 5;
+            case GARDEN, PARK, FARMLAND, FOREST, MEADOW, PARKING,
+                 SAND, ROCK, RUNWAY, APRON -> 6;
+            case POOL, TOWER, PLATFORM, WALL, FENCE, BARRIER, HEDGE, PYLON -> 7;
+            case TREE_ROW, TREE -> 8;
+            case STREET_LAMP, NODE_FEATURE -> 9;
+            default -> 7;
+        };
+    }
 
     public void placeSingleBlock(LevelChunk chunk,
             BlockPos.MutableBlockPos pos,
@@ -2696,37 +3922,53 @@ public boolean generateStructuresFromList(
             double lat,double lon,
             List<OsmStructureIndex.OsmStructure>
             allStructures){
+        activeStructure.set(s);
         int groundY=findSolidGround(chunk,pos,
             bx,bz,surfaceY);
         int bridgeY=findWaterSurface(chunk,pos,
             bx,bz,Math.max(surfaceY,groundY));
+        boolean waterCol=bridgeY>groundY;
         List<OsmStructureIndex.OsmStructure>
             roads=new ArrayList<>(),
             bridges=new ArrayList<>(),
-            railways=new ArrayList<>();
+            railways=new ArrayList<>(),
+            surfaceWays=new ArrayList<>(),
+            aboveGroundBuildings=new ArrayList<>();
         for(OsmStructureIndex.OsmStructure r:
                 allStructures)
             switch(r.type){
-                case ROAD,FOOTWAY,CYCLEWAY->
+                case ROAD,FOOTWAY,CYCLEWAY->{
+                    if(r.indoorUpperLevel)break;
                     roads.add(r);
-                case BRIDGE->bridges.add(r);
-                case RAILWAY->railways.add(r);
+                    surfaceWays.add(r);}
+                case BRIDGE->{
+                    bridges.add(r);
+                    surfaceWays.add(r);}
+                case RAILWAY->{
+                    if(r.indoorUpperLevel)break;
+                    railways.add(r);
+                    surfaceWays.add(r);}
+                case BUILDING,BUILDING_PART->
+                    aboveGroundBuildings.add(r);
                 default->{}
             }
+        activeChunkBuildings.set(aboveGroundBuildings);
+        activeChunkRailways.set(railways);
+        try{
         switch(s.type){
             case BUILDING->{
                 boolean underBridge=
                     isUnderBridgeZone(
                         lat,lon,bridges);
-                // This road re-runs on chunks the generator
-                // already built. If a building already stands
-                // on this column's terrain ground, never place
-                // another one here — not even a different
-                // source's copy, and not an elevated/station
-                // copy floated to deck height. (Floating-copy
-                // bug, newworld1: same tower placed at ground
-                // and again at deck+32 with rail on its roof.)
+                boolean hasCoveringPart=false;
+                for(OsmStructureIndex.OsmStructure bp
+                        :aboveGroundBuildings){
+                    if(bp.type==OsmStructureIndex
+                            .StructureType.BUILDING_PART
+                            &&bp.containsPoint(lat,lon)){
+                        hasCoveringPart=true;break;}}
                 if(config.buildings
+                        &&!hasCoveringPart
                         &&(!underBridge
                         ||isTransportationBuilding(s))
                         &&!hasBuildingAbove(chunk,pos,
@@ -2735,36 +3977,52 @@ public boolean generateStructuresFromList(
                         groundY,s,lat,lon,roads,
                         bridges);}
             case BUILDING_PART->{
-                // No already-built guard here: a part is
-                // MEANT to stack on its base building, so a
-                // building below is not proof of duplication.
                 boolean underBridge=
                     isUnderBridgeZone(
                         lat,lon,bridges);
+                boolean hasGroundPartOrHull=false;
+                if(s.minHeightBlocks()>0){
+                    for(OsmStructureIndex.OsmStructure other
+                            :aboveGroundBuildings){
+                        if(other==s)continue;
+                        if(other.minHeightBlocks()==0
+                                &&other.containsPoint(lat,lon)){
+                            hasGroundPartOrHull=true;break;}}}
                 if(config.buildings
                         &&(!underBridge
                         ||isTransportationBuilding(s)))
                     placeBuildingPart(chunk,pos,bx,bz,
                         groundY,s,lat,lon,roads,
-                        bridges);}
+                        bridges,hasGroundPartOrHull);}
             case BRIDGE->{
                 if(config.bridges)
                     placeBridge(chunk,pos,bx,bz,
                         bridgeY,s,lat,lon,roads,
                         railways,bridges);}
             case ROAD->{
-                if(config.roads)
-                    placeRoadNearest(chunk,pos,bx,bz,
-                        groundY,roads,bridges,
-                        lat,lon);}
+                if(config.roads&&!s.indoorUpperLevel){
+                    if(!waterCol)
+                        placeRoadNearest(chunk,
+                            pos,bx,bz,groundY,roads,
+                            bridges,lat,lon);}}
             case FOOTWAY,CYCLEWAY->{
-                if(config.roads)
-                    placeFootway(chunk,pos,bx,bz,
-                        groundY,s,lat,lon);}
+                if(config.roads&&!s.indoorUpperLevel){
+                    if(!waterCol&&isStepsWay(s))
+                        placeSurfaceSteps(chunk,pos,
+                            bx,bz,-1,-1,null,s,
+                            bridges,surfaceWays,
+                            lat,lon);
+                    else if(!waterCol)
+                        placeFootway(chunk,pos,
+                            bx,bz,groundY,s,bridges,
+                            lat,lon);}}
             case RAILWAY->{
-                if(config.railways)
-                    placeRailway(chunk,pos,bx,bz,
-                        groundY,s,bridges,lat,lon);}
+                if(config.railways&&!s.indoorUpperLevel){
+                    if(!waterCol)
+                        placeRailway(chunk,pos,bx,bz,
+                            groundY,s,bridges,
+                            surfaceWays,
+                            waterCol,lat,lon);}}
             case WALL->{
                 if(config.walls)
                     placeLinearBarrier(chunk,pos,bx,bz,
@@ -2783,37 +4041,42 @@ public boolean generateStructuresFromList(
             case GARDEN,PARK->{
                 if(config.gardens
                         &&s.containsPoint(lat,lon))
-                    placePark(chunk,pos,bx,bz,groundY,
+                    placePark(chunk,pos,bx,bz,groundY,s,
                         lat,lon,roads,bridges);}
             case FARMLAND->{
                 if(config.landuse
                         &&s.containsPoint(lat,lon))
                     placeFarmland(chunk,pos,bx,bz,
-                        groundY);}
+                        groundY,s,lat,lon,roads,bridges);}
             case FOREST->{
                 if(config.landuse
                         &&s.containsPoint(lat,lon))
-                    placeForest(chunk,pos,bx,bz,groundY,
+                    placeForest(chunk,pos,bx,bz,groundY,s,
                         lat,lon,roads,bridges);}
             case MEADOW->{
                 if(config.landuse
                         &&s.containsPoint(lat,lon))
                     placeMeadow(chunk,pos,bx,bz,
-                        groundY);}
+                        groundY,s);}
             case PARKING->{
                 if(config.landuse
                         &&s.containsPoint(lat,lon))
                     placeParking(chunk,pos,bx,bz,
-                        groundY);}
+                        groundY,s);}
             case STREET_LAMP->{
                 if(config.streetLights)
                     placeStreetLamp(chunk,pos,bx,bz,
                         groundY,s,lat,lon);}
+            case NODE_FEATURE->{
+                if(config.streetLights)
+                    placeNodeFeature(chunk,pos,bx,bz,
+                        groundY,s,lat,lon,roads,
+                        railways);}
             case SAND->{
                 if(config.landuse
                         &&s.containsPoint(lat,lon))
                     placeSand(chunk,pos,bx,bz,
-                        groundY);}
+                        groundY,s);}
             case ROCK->{
                 if(config.landuse
                         &&s.containsPoint(lat,lon))
@@ -2858,7 +4121,11 @@ public boolean generateStructuresFromList(
                 if(config.railways)
                     placePlatform(chunk,pos,bx,bz,
                         groundY,s,lat,lon);}
-        }}
+            default->{}
+        }
+        }finally{
+            activeChunkBuildings.remove();
+            activeChunkRailways.remove();}}
 
     // ================================================================
     // NON-BUILDING
@@ -2873,15 +4140,28 @@ public boolean generateStructuresFromList(
             List<OsmStructureIndex.OsmStructure> bridges,
             List<OsmStructureIndex.OsmStructure>
             railways){
+        if(s.underground||s.indoorUpperLevel)return;
         switch(s.type){
             case WALL->{
-                if(config.walls)
-                    placeLinearBarrier(chunk,pos,bx,bz,
-                        sy,s,lat,lon,STONE_WALL,2);}
+                if(config.walls){
+                    String ws=s.subType!=null?s.subType:"wall";
+                    if("city_wall".equals(ws))
+                        placeLinearBarrier(chunk,pos,bx,bz,sy,s,lat,lon,STONE_BRICK,4);
+                    else if("retaining_wall".equals(ws)||"cliff".equals(ws))
+                        placeLinearBarrier(chunk,pos,bx,bz,sy,s,lat,lon,COBBLESTONE,3);
+                    else
+                        placeLinearBarrier(chunk,pos,bx,bz,sy,s,lat,lon,STONE_WALL,2);}}
             case FENCE,BARRIER->{
-                if(config.walls)
-                    placeLinearBarrier(chunk,pos,bx,bz,
-                        sy,s,lat,lon,OAK_FENCE,1);}
+                if(config.walls){
+                    String bs=s.subType!=null?s.subType:"fence";
+                    if("guard_rail".equals(bs)||"handrail".equals(bs))
+                        placeLinearBarrier(chunk,pos,bx,bz,sy,s,lat,lon,MAST_FRAME,1);
+                    else if("jersey_barrier".equals(bs))
+                        placeLinearBarrier(chunk,pos,bx,bz,sy,s,lat,lon,STONE_WALL,1);
+                    else if("pipeline".equals(bs))
+                        placeLinearBarrier(chunk,pos,bx,bz,sy,s,lat,lon,POLISHED_ANDESITE,1);
+                    else
+                        placeLinearBarrier(chunk,pos,bx,bz,sy,s,lat,lon,OAK_FENCE,1);}}
             case HEDGE->{
                 if(config.walls)
                     placeLinearBarrier(chunk,pos,bx,bz,
@@ -2889,33 +4169,38 @@ public boolean generateStructuresFromList(
             case GARDEN,PARK->{
                 if(config.gardens
                         &&s.containsPoint(lat,lon))
-                    placePark(chunk,pos,bx,bz,sy,
+                    placePark(chunk,pos,bx,bz,sy,s,
                         lat,lon,roads,bridges);}
             case FARMLAND->{
                 if(config.landuse
                         &&s.containsPoint(lat,lon))
-                    placeFarmland(chunk,pos,bx,bz,sy);}
+                    placeFarmland(chunk,pos,bx,bz,sy,s,
+                        lat,lon,roads,bridges);}
             case FOREST->{
                 if(config.landuse
                         &&s.containsPoint(lat,lon))
-                    placeForest(chunk,pos,bx,bz,sy,
+                    placeForest(chunk,pos,bx,bz,sy,s,
                         lat,lon,roads,bridges);}
             case MEADOW->{
                 if(config.landuse
                         &&s.containsPoint(lat,lon))
-                    placeMeadow(chunk,pos,bx,bz,sy);}
+                    placeMeadow(chunk,pos,bx,bz,sy,s);}
             case PARKING->{
                 if(config.landuse
                         &&s.containsPoint(lat,lon))
-                    placeParking(chunk,pos,bx,bz,sy);}
+                    placeParking(chunk,pos,bx,bz,sy,s);}
             case STREET_LAMP->{
                 if(config.streetLights)
                     placeStreetLamp(chunk,pos,bx,bz,sy,
                         s,lat,lon);}
+            case NODE_FEATURE->{
+                if(config.streetLights)
+                    placeNodeFeature(chunk,pos,bx,bz,sy,
+                        s,lat,lon,roads,railways);}
             case SAND->{
                 if(config.landuse
                         &&s.containsPoint(lat,lon))
-                    placeSand(chunk,pos,bx,bz,sy);}
+                    placeSand(chunk,pos,bx,bz,sy,s);}
             case ROCK->{
                 if(config.landuse
                         &&s.containsPoint(lat,lon))
@@ -3074,8 +4359,169 @@ public boolean generateStructuresFromList(
             OsmStructureIndex.OsmStructure s,
             int edgeIdx){
         return Math.abs(edgeParameter(lat,lon,s,edgeIdx)
-            -0.5)<0.6/Math.max(1.0,
+            -0.5)<1.15/Math.max(1.0,
                 edgeLengthMeters(s,edgeIdx));}
+
+    private boolean isNearCardinalEdge(
+            OsmStructureIndex.OsmStructure s,
+            int edgeIdx) {
+        if (s.nodes == null || s.nodes.length < 2) return true;
+        int i = Math.floorMod(edgeIdx, s.nodes.length);
+        int j = (i + 1) % s.nodes.length;
+        double dx, dz;
+        if (tdf != null) {
+            double[] p0 = tdf.fromGeo(s.nodes[i].lat, s.nodes[i].lon);
+            double[] p1 = tdf.fromGeo(s.nodes[j].lat, s.nodes[j].lon);
+            if (p0 != null && p1 != null && Double.isFinite(p0[0]) && Double.isFinite(p1[0])) {
+                dx = p1[0] - p0[0];
+                dz = p1[1] - p0[1];
+            } else {
+                dx = (s.nodes[j].lon - s.nodes[i].lon) * Math.cos(Math.toRadians(s.nodes[i].lat));
+                dz = -(s.nodes[j].lat - s.nodes[i].lat);
+            }
+        } else {
+            dx = (s.nodes[j].lon - s.nodes[i].lon) * Math.cos(Math.toRadians(s.nodes[i].lat));
+            dz = -(s.nodes[j].lat - s.nodes[i].lat);
+        }
+        double len = Math.hypot(dx, dz);
+        if (len < 1e-6) return true;
+        return Math.max(Math.abs(dx), Math.abs(dz)) / len >= 0.90;
+    }
+
+    private Direction doorInwardFacing(
+            OsmStructureIndex.OsmStructure s,
+            int edgeIdx) {
+        if (s.nodes == null || s.nodes.length < 3) return Direction.NORTH;
+        int i = Math.floorMod(edgeIdx, s.nodes.length);
+        int j = (i + 1) % s.nodes.length;
+        double cLat = 0.0, cLon = 0.0;
+        int cnt = 0;
+        for (OsmStructureIndex.OsmNode n : s.nodes) {
+            cLat += n.lat;
+            cLon += n.lon;
+            cnt++;
+        }
+        cLat /= Math.max(1, cnt);
+        cLon /= Math.max(1, cnt);
+        double x0, z0, x1, z1, xc, zc;
+        if (tdf != null) {
+            double[] p0 = tdf.fromGeo(s.nodes[i].lat, s.nodes[i].lon);
+            double[] p1 = tdf.fromGeo(s.nodes[j].lat, s.nodes[j].lon);
+            double[] pc = tdf.fromGeo(cLat, cLon);
+            if (p0 != null && p1 != null && pc != null
+                    && Double.isFinite(p0[0]) && Double.isFinite(p1[0]) && Double.isFinite(pc[0])) {
+                x0 = p0[0]; z0 = p0[1];
+                x1 = p1[0]; z1 = p1[1];
+                xc = pc[0]; zc = pc[1];
+            } else {
+                double cs = Math.cos(Math.toRadians(cLat)) * 111320.0;
+                x0 = s.nodes[i].lon * cs; z0 = -s.nodes[i].lat * 111320.0;
+                x1 = s.nodes[j].lon * cs; z1 = -s.nodes[j].lat * 111320.0;
+                xc = cLon * cs;           zc = -cLat * 111320.0;
+            }
+        } else {
+            double cs = Math.cos(Math.toRadians(cLat)) * 111320.0;
+            x0 = s.nodes[i].lon * cs; z0 = -s.nodes[i].lat * 111320.0;
+            x1 = s.nodes[j].lon * cs; z1 = -s.nodes[j].lat * 111320.0;
+            xc = cLon * cs;           zc = -cLat * 111320.0;
+        }
+        double ex = x1 - x0, ez = z1 - z0;
+        double mx = 0.5 * (x0 + x1), mz = 0.5 * (z0 + z1);
+        double nx = -ez, nz = ex;
+        if (nx * (xc - mx) + nz * (zc - mz) < 0.0) {
+            nx = -nx;
+            nz = -nz;
+        }
+        if (Math.abs(nx) >= Math.abs(nz)) {
+            return nx >= 0.0 ? Direction.EAST : Direction.WEST;
+        }
+        return nz >= 0.0 ? Direction.SOUTH : Direction.NORTH;
+    }
+
+    /**
+     * Computes and caches a uniform, chunk-invariant {@code [flatGroundY, doorEdge]}
+     * for building {@code s} so multi-chunk hillside buildings never shear floor slabs,
+     * windows, roofs, or stairwells across columns or 16x16 chunk borders.
+     */
+    private int[] getOrComputeBuildingPlanY(
+            OsmStructureIndex.OsmStructure s,
+            List<OsmStructureIndex.OsmStructure> chunkRoads,
+            int bh,
+            int fallbackSurfaceY) {
+        if (s == null || s.nodes == null || s.nodes.length < 3) {
+            return new int[]{fallbackSurfaceY, 0};
+        }
+        long key = structureCacheKey(s);
+        if (key != 0L) {
+            int[] cached = buildingPlanYCache.get(key);
+            if (cached != null) return cached;
+        }
+        double cLat = (s.minLat + s.maxLat) * 0.5;
+        double cLon = (s.minLon + s.maxLon) * 0.5;
+        List<OsmStructureIndex.OsmStructure> mergedRoads = new ArrayList<>();
+        if (chunkRoads != null) mergedRoads.addAll(chunkRoads);
+        if (this.index != null) {
+            try {
+                for (OsmStructureIndex.OsmStructure cand : this.index.getStructuresForChunk(
+                        cLat - 0.0005, cLat + 0.0005, cLon - 0.0005, cLon + 0.0005, this.config)) {
+                    if (cand != null && (cand.type == OsmStructureIndex.StructureType.ROAD
+                                || cand.type == OsmStructureIndex.StructureType.FOOTWAY
+                                || cand.type == OsmStructureIndex.StructureType.CYCLEWAY)) {
+                        mergedRoads.add(cand);
+                    }
+                }
+            } catch (Exception ignored) {}
+        }
+        int doorEdge = findDoorEdge(s, mergedRoads, bh);
+        if (tdf == null) {
+            return new int[]{fallbackSurfaceY, doorEdge};
+        }
+        int[] samples = new int[s.nodes.length + 2];
+        int count = 0;
+        for (OsmStructureIndex.OsmNode n : s.nodes) {
+            double elev = tdf.getElevationInterpolated(n.lat, n.lon);
+            if (Double.isFinite(elev) && elev > -49.5) {
+                samples[count++] = TerraDensityFunctions.elevMetersToSurfaceY(elev, true);
+            }
+        }
+        double cElev = tdf.getElevationInterpolated(cLat, cLon);
+        if (Double.isFinite(cElev) && cElev > -49.5) {
+            samples[count++] = TerraDensityFunctions.elevMetersToSurfaceY(cElev, true);
+        }
+        int doorSampleY = Integer.MIN_VALUE;
+        if (s.entranceNodes != null && s.entranceNodes.length > 0) {
+            double eElev = tdf.getElevationInterpolated(
+                s.entranceNodes[0].lat, s.entranceNodes[0].lon);
+            if (Double.isFinite(eElev) && eElev > -49.5) {
+                doorSampleY = TerraDensityFunctions.elevMetersToSurfaceY(eElev, true);
+                samples[count++] = doorSampleY;
+            }
+        }
+        if (doorSampleY == Integer.MIN_VALUE && doorEdge >= 0 && doorEdge < s.nodes.length) {
+            int j = (doorEdge + 1) % s.nodes.length;
+            double mLat = 0.5 * (s.nodes[doorEdge].lat + s.nodes[j].lat);
+            double mLon = 0.5 * (s.nodes[doorEdge].lon + s.nodes[j].lon);
+            double dElev = tdf.getElevationInterpolated(mLat, mLon);
+            if (Double.isFinite(dElev) && dElev > -49.5) {
+                doorSampleY = TerraDensityFunctions.elevMetersToSurfaceY(dElev, true);
+                samples[count++] = doorSampleY;
+            }
+        }
+        if (count == 0) {
+            return new int[]{fallbackSurfaceY, doorEdge};
+        }
+        java.util.Arrays.sort(samples, 0, count);
+        int minY = samples[0];
+        int medY = samples[count / 2];
+        int targetY = (doorSampleY != Integer.MIN_VALUE) ? doorSampleY : medY;
+        int flatY = Math.max(minY, Math.min(targetY, minY + 8));
+        int[] res = new int[]{flatY, doorEdge};
+        if (key != 0L) {
+            if (buildingPlanYCache.size() > 16384) buildingPlanYCache.clear();
+            buildingPlanYCache.put(key, res);
+        }
+        return res;
+    }
 
     private int hashOsmId(long id){
         int h=(int)(id^(id>>>32));
@@ -3184,28 +4630,718 @@ public boolean generateStructuresFromList(
             ||s.equals("secondary")
             ||s.equals("tertiary"));}
 
+    // ================================================================
+    // FLOOR-TO-FLOOR STAIRS ENGINE (4-BLOCK AIR CLEARANCE)
+    // ================================================================
+
+    /**
+     * Pure block selector for twin-lane dog-leg switchback stairs inside multi-storey
+     * buildings ({@code FLOOR_HEIGHT = 5}):
+     * <ul>
+     *   <li>{@code laneA} carries even flights ({@code f = 0, 2, 4, ...}) ascending {@code nA -> nB}.</li>
+     *   <li>{@code laneB} carries odd flights ({@code f = 1, 3, 5, ...}) ascending {@code nB -> nA}.</li>
+     *   <li>Each flight places 5 directional {@link StairBlock} treads ({@code s = 1..5}) backed at
+     *       {@code stepY - 1} and clears 4 full blocks of open air ({@code stepY + 1 .. stepY + 4}).</li>
+     * </ul>
+     */
+    public static BlockState interiorStairwellBlock(
+            int y, int levels, boolean laneA, int k,
+            BlockState floorBlk, BlockState backingBlk,
+            BlockState stairAB, BlockState stairBA) {
+        if (y < 0 || levels <= 0) return AIR;
+        int firstFlight = laneA ? 0 : 1;
+        int stepOffset = laneA ? (k + 1) : (5 - k);
+        BlockState stairState = laneA ? stairAB : stairBA;
+        for (int f = firstFlight; f <= levels - 2; f += 2) {
+            int stepY = f * FLOOR_HEIGHT + stepOffset;
+            int backY = stepY - 1;
+            if (y == stepY) return stairState;
+            if (y == backY) return y == 0 ? floorBlk : backingBlk;
+            if (y >= stepY + 1 && y <= stepY + SurfaceCovers.STAIR_AIR_CLEARANCE) {
+                return AIR;
+            }
+        }
+        // Stair levels cap the flights, not the part's vertical envelope. Keep the
+        // regular interior floor grid above the last stair flight so a taller
+        // building:part is not hollowed out at those levels.
+        return (y % FLOOR_HEIGHT == 0) ? floorBlk : AIR;
+    }
+
+    /**
+     * Converts a geographic uphill vector {@code (latFrom, lonFrom) -> (latTo, lonTo)} into the
+     * exact Minecraft horizontal {@link Direction} (accounting for ModifiedAirocean face rotation
+     * when {@code tdf.fromGeo} is available, with standard equirectangular fallback for unit tests).
+     */
+    public Direction worldDirectionFromGeo(
+            double latFrom, double lonFrom,
+            double latTo, double lonTo) {
+        double dx, dz;
+        double[] p0 = tdf != null ? tdf.fromGeo(latFrom, lonFrom) : null;
+        double[] p1 = tdf != null ? tdf.fromGeo(latTo, lonTo) : null;
+        if (p0 != null && p1 != null
+                && Double.isFinite(p0[0]) && Double.isFinite(p0[1])
+                && Double.isFinite(p1[0]) && Double.isFinite(p1[1])) {
+            dx = p1[0] - p0[0];
+            dz = p1[1] - p0[1];
+        } else {
+            double cosLat = Math.max(0.2,
+                Math.cos(Math.toRadians((latFrom + latTo) * 0.5)));
+            dx = (lonTo - lonFrom) * cosLat;
+            dz = -(latTo - latFrom);
+        }
+        if (Math.abs(dx) < 1e-12 && Math.abs(dz) < 1e-12) {
+            return Direction.NORTH;
+        }
+        if (Math.abs(dx) >= Math.abs(dz)) {
+            return dx >= 0.0 ? Direction.EAST : Direction.WEST;
+        }
+        return dz >= 0.0 ? Direction.SOUTH : Direction.NORTH;
+    }
+
+    public static BlockState stepStairState(
+            BlockState stepBase, Direction uphillFacing) {
+        Block blk;
+        if (stepBase == OAK_PLANKS) blk = Blocks.OAK_STAIRS;
+        else if (stepBase == SPRUCE_PLANKS) blk = Blocks.SPRUCE_STAIRS;
+        else if (stepBase == BIRCH_PLANKS) blk = Blocks.BIRCH_STAIRS;
+        else if (stepBase == DARK_OAK_PLANKS) blk = Blocks.DARK_OAK_STAIRS;
+        else if (stepBase == BRICK) blk = Blocks.BRICK_STAIRS;
+        else if (stepBase == STONE_BRICK) blk = Blocks.STONE_BRICK_STAIRS;
+        else if (stepBase == COBBLESTONE) blk = Blocks.COBBLESTONE_STAIRS;
+        else if (stepBase == POLISHED_ANDESITE) blk = Blocks.POLISHED_ANDESITE_STAIRS;
+        else if (stepBase == POLISHED_DIORITE) blk = Blocks.POLISHED_DIORITE_STAIRS;
+        else if (stepBase == QUARTZ || stepBase == SMOOTH_QUARTZ) blk = Blocks.SMOOTH_QUARTZ_STAIRS;
+        else if (stepBase == SANDSTONE) blk = Blocks.SANDSTONE_STAIRS;
+        else if (stepBase == RED_SANDSTONE) blk = Blocks.RED_SANDSTONE_STAIRS;
+        else blk = Blocks.STONE_STAIRS;
+        return SurfaceCovers.makeStairState(blk, uphillFacing);
+    }
+
+    /**
+     * Computes and caches a chunk-independent, axis-aligned integer block stairwell plan
+     * {@code [x0, z0, axis, laneWidth]} for building {@code s} so that:
+     * <ul>
+     *   <li>Every {@link StairBlock} aligns strictly with Minecraft's cardinal grid even on
+     *       diagonal street footprints (eliminating diagonal lane shearing);</li>
+     *   <li>Both lanes ({@code laneA} even flights + {@code laneB} odd flights) and both end
+     *       landings ({@code k = -1} and {@code k = 5}) are verified strictly inside the building
+     *       interior away from exterior and courtyard walls.</li>
+     * </ul>
+     */
+    private int[] getOrComputeBuildingStairPlan(
+            OsmStructureIndex.OsmStructure s, int levels) {
+        if (tdf == null || s == null || s.nodes == null || s.nodes.length < 3
+                || levels < MIN_LEVELS_FOR_STAIRS) {
+            return NO_BUILDING_STAIR_PLAN;
+        }
+        long baseKey = structureCacheKey(s);
+        long key = baseKey != 0L
+            ? (baseKey * 31L + levels)
+            : (((long) System.identityHashCode(s) << 8) ^ levels);
+        int[] cached = buildingStairPlanCache.get(key);
+        if (cached != null) return cached;
+        if (buildingStairPlanCache.size() > 8192) {
+            buildingStairPlanCache.clear();
+        }
+        int[] computed = computeBuildingStairPlan(s, levels);
+        buildingStairPlanCache.put(key, computed);
+        return computed;
+    }
+
+    private int[] computeBuildingStairPlan(
+            OsmStructureIndex.OsmStructure s, int levels) {
+        int minBx = Integer.MAX_VALUE, maxBx = Integer.MIN_VALUE;
+        int minBz = Integer.MAX_VALUE, maxBz = Integer.MIN_VALUE;
+        long sumX = 0L, sumZ = 0L;
+        int validVerts = 0;
+        for (OsmStructureIndex.OsmNode n : s.nodes) {
+            double[] p = tdf.fromGeo(n.lat, n.lon);
+            if (p == null || !Double.isFinite(p[0]) || !Double.isFinite(p[1])) continue;
+            int px = (int) Math.round(p[0]);
+            int pz = (int) Math.round(p[1]);
+            if (px < minBx) minBx = px;
+            if (px > maxBx) maxBx = px;
+            if (pz < minBz) minBz = pz;
+            if (pz > maxBz) maxBz = pz;
+            sumX += px;
+            sumZ += pz;
+            validVerts++;
+        }
+        if (validVerts < 3 || maxBx - minBx < 4 || maxBz - minBz < 4) {
+            return NO_BUILDING_STAIR_PLAN;
+        }
+        int centX = (int) Math.round((double) sumX / validVerts);
+        int centZ = (int) Math.round((double) sumZ / validVerts);
+        int spanX = maxBx - minBx;
+        int spanZ = maxBz - minBz;
+        if (spanX > 512 || spanZ > 512) {
+            // Bound search window around centroid on huge complexes
+            minBx = Math.max(minBx, centX - 64);
+            maxBx = Math.min(maxBx, centX + 64);
+            minBz = Math.max(minBz, centZ - 64);
+            maxBz = Math.min(maxBz, centZ + 64);
+            spanX = maxBx - minBx;
+            spanZ = maxBz - minBz;
+        }
+
+        java.util.Map<Long, Boolean> cellMemo = new java.util.HashMap<>();
+        int stepX = Math.max(1, spanX / 14);
+        int stepZ = Math.max(1, spanZ / 14);
+        List<int[]> candidates = new ArrayList<>();
+        candidates.add(new int[]{centX, centZ});
+        for (int gz = minBz + 1; gz <= maxBz - 1; gz += stepZ) {
+            for (int gx = minBx + 1; gx <= maxBx - 1; gx += stepX) {
+                candidates.add(new int[]{gx, gz});
+            }
+        }
+        candidates.sort(Comparator.comparingLong(a -> {
+            long dx = (long) a[0] - centX;
+            long dz = (long) a[1] - centZ;
+            return dx * dx + dz * dz;
+        }));
+
+        int preferAxis = (spanX >= spanZ) ? 0 : 1;
+        int[] axes = new int[]{preferAxis, 1 - preferAxis};
+        for (int laneW : new int[]{2, 1}) {
+            int totalW = (levels >= 3) ? laneW * 2 : laneW;
+            for (int[] c : candidates) {
+                for (int axis : axes) {
+                    int x0 = (axis == 0) ? (c[0] - 2) : (c[0] - totalW / 2);
+                    int z0 = (axis == 0) ? (c[1] - totalW / 2) : (c[1] - 2);
+                    if (fitsInteriorStairBox(s, x0, z0, axis, totalW, cellMemo)) {
+                        return new int[]{x0, z0, axis, laneW};
+                    }
+                }
+            }
+        }
+        return NO_BUILDING_STAIR_PLAN;
+    }
+
+    private boolean fitsInteriorStairBox(
+            OsmStructureIndex.OsmStructure s,
+            int x0, int z0, int axis, int totalW,
+            java.util.Map<Long, Boolean> cellMemo) {
+        // Require k in [-1..5] (5 stair steps + 1-block interior landing on each end)
+        // and w in [0..totalW-1] to all be strictly interior away from outer & courtyard walls.
+        for (int k = -1; k <= 5; k++) {
+            for (int w = 0; w < totalW; w++) {
+                int bx = (axis == 0) ? (x0 + k) : (x0 + w);
+                int bz = (axis == 0) ? (z0 + w) : (z0 + k);
+                if (!isInteriorStairCell(s, bx, bz, cellMemo)) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    private boolean isInteriorStairCell(
+            OsmStructureIndex.OsmStructure s,
+            int bx, int bz,
+            java.util.Map<Long, Boolean> cellMemo) {
+        long key = (((long) bx) << 32) ^ (bz & 0xffffffffL);
+        Boolean cached = cellMemo.get(key);
+        if (cached != null) return cached;
+        double[] geo = tdf.toGeo(bx, bz);
+        if (geo == null || Double.isNaN(geo[0]) || Double.isNaN(geo[1])) {
+            cellMemo.put(key, Boolean.FALSE);
+            return false;
+        }
+        double lon = geo[0], lat = geo[1];
+        if (!s.containsPoint(lat, lon) || edgeDistMeters(lat, lon, s) < WALL_THICKNESS_M + 0.12) {
+            cellMemo.put(key, Boolean.FALSE);
+            return false;
+        }
+        if (s.innerRings != null) {
+            for (OsmStructureIndex.OsmNode[] ring : s.innerRings) {
+                if (ring == null || ring.length < 2) continue;
+                for (int i = 0; i < ring.length; i++) {
+                    int j = (i + 1) % ring.length;
+                    double d = OsmStructureIndex.OsmStructure.ptSegDist(
+                        lat, lon, ring[i].lat, ring[i].lon, ring[j].lat, ring[j].lon) * 111320.0;
+                    if (d < WALL_THICKNESS_M + 0.12) {
+                        cellMemo.put(key, Boolean.FALSE);
+                        return false;
+                    }
+                }
+            }
+        }
+        cellMemo.put(key, Boolean.TRUE);
+        return true;
+    }
+
+    /**
+     * Projects {@code (lat, lon)} onto an ordered polyline {@code pts} (oriented bottom -> top),
+     * returning {@code [perpDistM, sAlongM, totalLenM, segIdx, signedDistM]}.
+     */
+    private static double[] projectOntoPolyline(
+            OsmStructureIndex.OsmNode[] pts,
+            double lat, double lon) {
+        if (pts == null || pts.length < 2) {
+            return new double[]{Double.MAX_VALUE, 0.0, 0.0, 0.0, Double.MAX_VALUE};
+        }
+        double cosLat = Math.max(0.2, Math.cos(Math.toRadians(lat)));
+        double minD = Double.MAX_VALUE;
+        double bestSignedD = Double.MAX_VALUE;
+        double bestS = 0.0;
+        int bestSeg = 0;
+        double accum = 0.0;
+        for (int i = 0; i < pts.length - 1; i++) {
+            double ax = pts[i].lon * cosLat * 111320.0;
+            double ay = pts[i].lat * 111320.0;
+            double bx = pts[i + 1].lon * cosLat * 111320.0;
+            double by = pts[i + 1].lat * 111320.0;
+            double px = lon * cosLat * 111320.0;
+            double py = lat * 111320.0;
+            double vx = bx - ax, vy = by - ay;
+            double segLenSq = vx * vx + vy * vy;
+            double segLen = Math.sqrt(segLenSq);
+            double t = segLenSq > 1e-9
+                ? Math.max(0.0, Math.min(1.0,
+                    ((px - ax) * vx + (py - ay) * vy) / segLenSq))
+                : 0.0;
+            double qx = ax + t * vx, qy = ay + t * vy;
+            double d = Math.hypot(px - qx, py - qy);
+            if (d < minD) {
+                minD = d;
+                double cross = vx * (py - ay) - vy * (px - ax);
+                bestSignedD = (cross >= 0.0 ? 1.0 : -1.0) * d;
+                bestS = accum + t * segLen;
+                bestSeg = i;
+            }
+            accum += segLen;
+        }
+        return new double[]{minD, bestS, accum, bestSeg, bestSignedD};
+    }
+
+    private static OsmStructureIndex.OsmNode[] orientAndExtendPolyline(
+            OsmStructureIndex.OsmNode[] nodes,
+            boolean startIsBottom,
+            double extendStartM,
+            double extendEndM) {
+        int n = nodes.length;
+        OsmStructureIndex.OsmNode[] base = new OsmStructureIndex.OsmNode[n];
+        if (startIsBottom) {
+            System.arraycopy(nodes, 0, base, 0, n);
+        } else {
+            for (int i = 0; i < n; i++) base[i] = nodes[n - 1 - i];
+        }
+        if (n < 2 || (extendStartM <= 0.05 && extendEndM <= 0.05)) {
+            return base;
+        }
+        OsmStructureIndex.OsmNode[] out = base.clone();
+        if (extendStartM > 0.05) {
+            OsmStructureIndex.OsmNode a = out[0], b = out[1];
+            double cos = Math.max(0.2, Math.cos(Math.toRadians(a.lat)));
+            double dLatM = (a.lat - b.lat) * 111320.0;
+            double dLonM = (a.lon - b.lon) * cos * 111320.0;
+            double len = Math.hypot(dLatM, dLonM);
+            if (len > 1e-4) {
+                out[0] = new OsmStructureIndex.OsmNode(
+                    a.lat + (dLatM / len) * extendStartM / 111320.0,
+                    a.lon + (dLonM / len) * extendStartM / (111320.0 * cos));
+            }
+        }
+        if (extendEndM > 0.05) {
+            OsmStructureIndex.OsmNode a = out[n - 2], b = out[n - 1];
+            double cos = Math.max(0.2, Math.cos(Math.toRadians(b.lat)));
+            double dLatM = (b.lat - a.lat) * 111320.0;
+            double dLonM = (b.lon - a.lon) * cos * 111320.0;
+            double len = Math.hypot(dLatM, dLonM);
+            if (len > 1e-4) {
+                out[n - 1] = new OsmStructureIndex.OsmNode(
+                    b.lat + (dLatM / len) * extendEndM / 111320.0,
+                    b.lon + (dLonM / len) * extendEndM / (111320.0 * cos));
+            }
+        }
+        return out;
+    }
+
+
+    private static double[] pointAtDistanceAlong(
+            OsmStructureIndex.OsmNode[] pts, double sTarget) {
+        double rem = Math.max(0.0, sTarget);
+        for (int i = 0; i < pts.length - 1; i++) {
+            double cos = Math.max(0.2, Math.cos(Math.toRadians(pts[i].lat)));
+            double dLatM = (pts[i + 1].lat - pts[i].lat) * 111320.0;
+            double dLonM = (pts[i + 1].lon - pts[i].lon) * cos * 111320.0;
+            double seg = Math.hypot(dLatM, dLonM);
+            if (rem <= seg || i == pts.length - 2) {
+                double t = seg > 1e-6 ? Math.min(1.0, rem / seg) : 0.0;
+                return new double[]{
+                    pts[i].lat + t * (pts[i + 1].lat - pts[i].lat),
+                    pts[i].lon + t * (pts[i + 1].lon - pts[i].lon)
+                };
+            }
+            rem -= seg;
+        }
+        OsmStructureIndex.OsmNode last = pts[pts.length - 1];
+        return new double[]{last.lat, last.lon};
+    }
+
+
+    private double segmentDiagFactor(
+            OsmStructureIndex.OsmNode a,
+            OsmStructureIndex.OsmNode b) {
+        if (a == null || b == null) return 0.0;
+        double dx, dz;
+        if (tdf != null) {
+            double[] p0 = tdf.fromGeo(a.lat, a.lon);
+            double[] p1 = tdf.fromGeo(b.lat, b.lon);
+            if (p0 != null && p1 != null && Double.isFinite(p0[0]) && Double.isFinite(p1[0])) {
+                dx = p1[0] - p0[0];
+                dz = p1[1] - p0[1];
+            } else {
+                dx = (b.lon - a.lon) * Math.cos(Math.toRadians(a.lat));
+                dz = -(b.lat - a.lat);
+            }
+        } else {
+            dx = (b.lon - a.lon) * Math.cos(Math.toRadians(a.lat));
+            dz = -(b.lat - a.lat);
+        }
+        double len = Math.hypot(dx, dz);
+        if (len < 1e-6) return 0.0;
+        return Math.min(1.0, 2.0 * Math.min(Math.abs(dx) / len, Math.abs(dz) / len));
+    }
+
+    private boolean isForwardStepBlockedBySideWall(
+            OsmStructureIndex.OsmNode[] pts,
+            int bx, int bz,
+            Direction uphillDir,
+            double stairInnerHW) {
+        if (tdf == null || uphillDir == null) return false;
+        int nx = bx + uphillDir.getStepX();
+        int nz = bz + uphillDir.getStepZ();
+        double[] nGeo = tdf.toGeo(nx, nz);
+        if (nGeo == null || !Double.isFinite(nGeo[0]) || !Double.isFinite(nGeo[1])) return false;
+        double nextDist = projectOntoPolyline(pts, nGeo[1], nGeo[0])[0];
+        return nextDist > stairInnerHW - 0.02;
+    }
+
+
+
+    private int endpointBridgeDeckRise(
+            OsmStructureIndex.OsmNode n,
+            OsmStructureIndex.OsmStructure self,
+            List<OsmStructureIndex.OsmStructure> bridges) {
+        if (n == null || bridges == null) return -1;
+        final double EPS = 6e-6;
+        int best = -1;
+        for (OsmStructureIndex.OsmStructure b : bridges) {
+            if (b.osmId == self.osmId) continue;
+            if (n.lat < b.minLat - EPS || n.lat > b.maxLat + EPS
+                    || n.lon < b.minLon - EPS || n.lon > b.maxLon + EPS) {
+                continue;
+            }
+            for (OsmStructureIndex.OsmNode bn : b.nodes) {
+                if (Math.abs(bn.lat - n.lat) < EPS
+                        && Math.abs(bn.lon - n.lon) < EPS) {
+                    int rise = OsmLayerRules.effectiveBridgeLayer(b.layer) * BRIDGE_HEIGHT;
+                    best = Math.max(best, rise);
+                    break;
+                }
+            }
+        }
+        return best;
+    }
+
+    /**
+     * Places above-ground {@code highway=steps} across all 3 surface/elevated regimes,
+     * always enforcing 4 full blocks of open air clearance ({@code stepY + 1 .. stepY + 4}):
+     * <ol>
+     *   <li>Footbridge stairs connecting ground to an elevated {@code BRIDGE} deck;</li>
+     *   <li>Multi-level stairs &amp; escalators ({@code level=0;1}, {@code level=1;2}, etc.);</li>
+     *   <li>Outdoor sloped hillside / plaza / monument steps.</li>
+     * </ol>
+     */
+    private void placeSurfaceSteps(
+            ChunkAccess chunk,
+            BlockPos.MutableBlockPos pos,
+            int bx, int bz,
+            int lx, int lz,
+            int[][] solidYs,
+            OsmStructureIndex.OsmStructure s,
+            List<OsmStructureIndex.OsmStructure> bridges,
+            List<OsmStructureIndex.OsmStructure> surfaceWays,
+            double lat, double lon) {
+        if (s.indoorUpperLevel) return;
+        if (s.nodes == null || s.nodes.length < 2) return;
+
+        int sy = (solidYs != null && lx >= 0 && lx < 16 && lz >= 0 && lz < 16)
+            ? solidYs[lx][lz]
+            : findSolidGround(chunk, pos, bx, bz, tdf.classify(bx, bz).surfaceY);
+        int maxY = chunk.getMaxBuildHeight() - 2;
+        int minY = chunk.getMinBuildHeight() + 2;
+
+        double baseHW = s.explicitWidth > 0
+            ? Math.max(1.1, Math.min(s.explicitWidth / 2.0, 4.0))
+            : (s.escalator ? 1.2 : 1.3);
+        double hw = baseHW * config.roadWidthScale;
+
+        int bStartRise = endpointBridgeDeckRise(s.startNode(), s, bridges);
+        int bEndRise = endpointBridgeDeckRise(s.endNode(), s, bridges);
+        double[] lb = OsmLayerRules.parseLevelBounds(s.levelTag);
+        boolean hasLevelSpan = lb != null && (lb[1] - lb[0]) >= 0.45 && lb[1] > 0.0;
+        boolean hasBridgeEnd = bStartRise > 0 || bEndRise > 0;
+
+        // ── Regimes 1 & 2: Elevated Footbridge Stairs & Multi-Level Floor-to-Floor Stairs ──
+        if (hasBridgeEnd || hasLevelSpan) {
+            int startRise, endRise;
+            if (hasBridgeEnd) {
+                startRise = Math.max(0, bStartRise);
+                endRise = Math.max(0, bEndRise);
+                if (startRise == endRise) {
+                    boolean up = s.inclineTag == null
+                        || !"down".equalsIgnoreCase(s.inclineTag.trim());
+                    if (up) startRise = 0; else endRise = 0;
+                }
+            } else {
+                int lowRise = Math.max(0, (int) Math.round(lb[0] * FLOOR_HEIGHT));
+                int highRise = Math.max(lowRise + 2, (int) Math.round(lb[1] * FLOOR_HEIGHT));
+                boolean sSurf = lowRise == 0
+                    && touchesMatchingSurfaceWay(s.startNode(), s, surfaceWays);
+                boolean eSurf = lowRise == 0
+                    && touchesMatchingSurfaceWay(s.endNode(), s, surfaceWays);
+                boolean startIsBottom;
+                if (sSurf && !eSurf) startIsBottom = true;
+                else if (eSurf && !sSurf) startIsBottom = false;
+                else if (s.inclineTag != null
+                        && "down".equalsIgnoreCase(s.inclineTag.trim())) {
+                    startIsBottom = false;
+                } else {
+                    startIsBottom = true;
+                }
+                startRise = startIsBottom ? lowRise : highRise;
+                endRise = startIsBottom ? highRise : lowRise;
+            }
+
+            boolean startIsBottom = startRise <= endRise;
+            int lowRise = Math.min(startRise, endRise);
+            int highRise = Math.max(startRise, endRise);
+            int verticalRise = Math.max(1, highRise - lowRise);
+            double rawLen = Math.max(0.5, bridgeTotalLength(s));
+
+            // Keep elevated bridge/upper-floor node pinned; extend bottom ground run if short
+            double extBot = (lowRise == 0 && rawLen < verticalRise)
+                ? Math.min(12.0, verticalRise - rawLen)
+                : 0.0;
+            OsmStructureIndex.OsmNode[] pts = orientAndExtendPolyline(
+                s.nodes, startIsBottom, extBot, 0.0);
+            double[] proj = projectOntoPolyline(pts, lat, lon);
+            double dist = proj[0];
+            if (dist > hw + 0.85) return;
+
+            double sAlong = proj[1];
+            double effLen = Math.max(1.0, proj[2]);
+            int segIdx = Math.min(pts.length - 2, Math.max(0, (int) proj[3]));
+            double u = Math.max(0.0, Math.min(1.0, sAlong / effLen));
+
+            int bottomY = sy + lowRise;
+            int topY = sy + highRise;
+            double exactY = bottomY + (topY - bottomY) * u;
+            double stepDelta = Math.min(1.0, (double) verticalRise / effLen);
+            int lowInt = (int) Math.floor(Math.max(bottomY, exactY - 0.5 * stepDelta) + 1e-6);
+            int highInt = (int) Math.floor(Math.min(topY, exactY + 0.5 * stepDelta) + 1e-6);
+            boolean directionalStair = highInt > lowInt;
+            int stepY = Math.min(maxY, directionalStair ? highInt : lowInt);
+
+            if (dist > hw) {
+                if (s.handrailMode >= 0 && stepY + 1 <= maxY) {
+                    if (stepY >= minY) {
+                        pos.set(bx, stepY, bz);
+                        setOwned(chunk, pos, s.escalator ? POLISHED_ANDESITE : STONE_BRICK, false);
+                    }
+                    pos.set(bx, stepY + 1, bz);
+                    setOwned(chunk, pos,
+                        s.escalator
+                            ? Blocks.IRON_BARS.defaultBlockState()
+                            : Blocks.STONE_BRICK_WALL.defaultBlockState(),
+                        false);
+                }
+                return;
+            }
+
+            // Stringer + periodic support piers when outdoors
+            if (stepY - 1 >= minY) {
+                pos.set(bx, stepY - 1, bz);
+                setOwned(chunk, pos, s.escalator ? POLISHED_ANDESITE : STONE_BRICK, false);
+            }
+            if (!hasLevelSpan && stepY - 2 > sy && dist < 0.7
+                    && Math.floorMod((int) Math.round(sAlong), 5) == 0) {
+                for (int py = sy + 1; py <= stepY - 2; py++) {
+                    pos.set(bx, py, bz);
+                    setOwned(chunk, pos, STONE_BRICK, false);
+                }
+            }
+
+            Direction uphillDir = worldDirectionFromGeo(
+                pts[segIdx].lat, pts[segIdx].lon,
+                pts[segIdx + 1].lat, pts[segIdx + 1].lon);
+            BlockState baseMat = selectOutdoorStepBase(s);
+            BlockState tread = directionalStair
+                ? (s.escalator
+                    ? SurfaceCovers.makeStairState(Blocks.POLISHED_ANDESITE_STAIRS, uphillDir)
+                    : stepStairState(baseMat, uphillDir))
+                : (s.escalator ? POLISHED_ANDESITE : baseMat);
+            pos.set(bx, stepY, bz);
+            setOwned(chunk, pos, tread, false);
+
+            // 4 full blocks of open air clearance above every step (punches upper floor slabs cleanly)
+            for (int y = stepY + 1;
+                    y <= Math.min(maxY, stepY + SurfaceCovers.STAIR_AIR_CLEARANCE);
+                    y++) {
+                pos.set(bx, y, bz);
+                BlockState cur = chunk.getBlockState(pos);
+                if (!cur.isAir() && !isWaterBlock(cur)) {
+                    setOwned(chunk, pos, AIR, false);
+                }
+            }
+            return;
+        }
+
+        // ── Regime 3: Outdoor Hillside / Park / Monument Steps ──
+        double limit = s.tunnelShape == TunnelShape.AVALANCHE_GALLERY ? hw + 1.1 : hw + 0.8;
+        double[] rawProj = projectOntoPolyline(s.nodes, lat, lon);
+        double dist = rawProj[0];
+        if (dist > limit) return;
+        if (!s.buildingPassage
+                && (isInsideAboveGroundBuilding(lat, lon)
+                || hasBuildingAbove(chunk, pos, bx, bz, sy))) {
+            return;
+        }
+
+        OsmStructureIndex.OsmNode n0 = s.startNode();
+        OsmStructureIndex.OsmNode n1 = s.endNode();
+        double e0 = tdf != null ? tdf.getElevationInterpolated(n0.lat, n0.lon) : sy;
+        double e1 = tdf != null ? tdf.getElevationInterpolated(n1.lat, n1.lon) : sy;
+        boolean startIsLow;
+        if (Math.abs(e1 - e0) >= 0.75) {
+            startIsLow = e0 <= e1;
+        } else if (s.inclineTag != null && "down".equalsIgnoreCase(s.inclineTag.trim())) {
+            startIsLow = false;
+        } else {
+            startIsLow = true;
+        }
+        int segIdx = Math.min(s.nodes.length - 2, Math.max(0, (int) rawProj[3]));
+        OsmStructureIndex.OsmNode fromN = startIsLow ? s.nodes[segIdx] : s.nodes[segIdx + 1];
+        OsmStructureIndex.OsmNode toN = startIsLow ? s.nodes[segIdx + 1] : s.nodes[segIdx];
+        Direction uphillDir = worldDirectionFromGeo(fromN.lat, fromN.lon, toN.lat, toN.lon);
+
+        if (dist > hw) {
+            boolean wantRail = s.handrailMode > 0
+                || (s.handrailMode == 0 && Math.abs(e1 - e0) >= 2.5);
+            if (wantRail && sy + 1 <= maxY && dist <= hw + 0.8) {
+                BlockState baseMat = selectOutdoorStepBase(s);
+                BlockState rail = (baseMat == OAK_PLANKS || baseMat == SPRUCE_PLANKS)
+                    ? Blocks.OAK_FENCE.defaultBlockState()
+                    : Blocks.STONE_BRICK_WALL.defaultBlockState();
+                pos.set(bx, sy + 1, bz);
+                if (chunk.getBlockState(pos).isAir()) {
+                    setOwned(chunk, pos, rail, false);
+                }
+            }
+            return;
+        }
+
+        // Check downhill neighbour ground Y so every +1 terrain rise becomes a smooth StairBlock
+        int downLx = lx - uphillDir.getStepX();
+        int downLz = lz - uphillDir.getStepZ();
+        int downY;
+        if (solidYs != null && downLx >= 0 && downLx < 16 && downLz >= 0 && downLz < 16) {
+            downY = solidYs[downLx][downLz];
+        } else if (tdf != null) {
+            downY = tdf.classify(bx - uphillDir.getStepX(), bz - uphillDir.getStepZ()).surfaceY;
+        } else {
+            downY = sy;
+        }
+
+        BlockState baseMat = selectOutdoorStepBase(s);
+        if (sy > downY) {
+            if (sy - 1 >= minY) {
+                pos.set(bx, sy - 1, bz);
+                setOwned(chunk, pos, baseMat, false);
+            }
+            pos.set(bx, sy, bz);
+            setOwned(chunk, pos, stepStairState(baseMat, uphillDir), false);
+        } else {
+            pos.set(bx, sy, bz);
+            setOwned(chunk, pos, baseMat, false);
+        }
+
+        if (s.buildingPassage && s.tunnelShape != TunnelShape.AVALANCHE_GALLERY) {
+            carveBuildingPassage(chunk, pos, bx, bz, sy, dist, hw, bridges, lat, lon);
+        } else {
+            // 4 full blocks of open air clearance above outdoor steps
+            clearSafe(chunk, pos, bx, bz, sy, SurfaceCovers.STAIR_AIR_CLEARANCE);
+        }
+        applyAvalancheGalleryIfNeeded(chunk, pos, bx, bz, sy, s, lat, lon, hw, false);
+    }
+
+    private static BlockState selectOutdoorStepBase(
+            OsmStructureIndex.OsmStructure s) {
+        String raw = s.surface != null ? s.surface : s.material;
+        if (raw != null) {
+            return switch (raw.trim().toLowerCase()) {
+                case "wood", "timber" -> OAK_PLANKS;
+                case "brick", "bricks" -> BRICK;
+                case "cobblestone", "sett", "unhewn_cobblestone" -> COBBLESTONE;
+                case "asphalt", "concrete" -> POLISHED_ANDESITE;
+                case "sandstone" -> SANDSTONE;
+                case "granite", "marble" -> SMOOTH_QUARTZ;
+                default -> STONE_BRICK;
+            };
+        }
+        return STONE_BRICK;
+    }
+
     private void placeFootway(ChunkAccess chunk,
             BlockPos.MutableBlockPos pos,
             int bx,int bz,int sy,
             OsmStructureIndex.OsmStructure s,
+            List<OsmStructureIndex.OsmStructure> bridges,
             double lat,double lon){
-        if(s.distanceToLine(lat,lon)
-                >1.0*config.roadWidthScale)return;
-        if(hasBuildingAbove(chunk,pos,bx,bz,sy))return;
-        BlockState sf;
-        if(s.type==OsmStructureIndex
-                .StructureType.CYCLEWAY)
-            sf=RED_CONCRETE;
-        else if(s.surface!=null)
-            sf=switch(s.surface.toLowerCase()){
-                case "asphalt"->ROAD_SMOOTH;
-                case "paving_stones"->STONE_BRICK;
-                case "gravel"->ROAD_GRAVEL;
-                default->ROAD_DIRT;};
-        else sf=ROAD_DIRT;
-        pos.set(bx,sy,bz);
-        setOwned(chunk, pos,sf,false);
-        clearSafe(chunk,pos,bx,bz,sy,1);}
+        if(s.indoorUpperLevel)
+            return;
+        double baseHW=s.buildingPassage
+            ?Math.max(1.5,s.explicitWidth>0
+                ?Math.min(s.explicitWidth/2.0,4.0):1.5)
+            :1.0;
+        double hw=baseHW*config.roadWidthScale;
+        double limit=s.tunnelShape
+            ==TunnelShape.AVALANCHE_GALLERY?hw+1.1:hw;
+        double dist=s.distanceToLine(lat,lon);
+        if(dist>limit)return;
+        if(!s.buildingPassage
+                &&(isInsideAboveGroundBuilding(lat,lon)
+                ||hasBuildingAbove(chunk,pos,bx,bz,sy)))
+            return;
+        if(dist<=hw){
+            BlockState footOverride = OsmBlockMappingRegistry.resolveTagOverride(
+                OsmBlockMappingRegistry.ROLE_FOOTWAY_SURFACE, s.rawTags);
+            BlockState sf;
+            if(footOverride!=null)
+                sf=footOverride;
+            else if(s.type==OsmStructureIndex
+                    .StructureType.CYCLEWAY)
+                sf=RED_CONCRETE;
+            else if(s.surface!=null)
+                sf=switch(s.surface.toLowerCase()){
+                    case "asphalt"->ROAD_SMOOTH;
+                    case "paving_stones"->STONE_BRICK;
+                    case "gravel"->ROAD_GRAVEL;
+                    default->ROAD_DIRT;};
+            else sf=s.buildingPassage
+                ?STONE_BRICK:ROAD_DIRT;
+            pos.set(bx,sy,bz);
+            setOwned(chunk, pos,sf,false);
+            if(s.buildingPassage
+                    &&s.tunnelShape
+                    !=TunnelShape.AVALANCHE_GALLERY)
+                carveBuildingPassage(chunk,pos,bx,bz,sy,
+                    dist,hw,bridges,lat,lon);
+            else clearSafe(chunk,pos,bx,bz,sy,1);}
+        applyAvalancheGalleryIfNeeded(
+            chunk,pos,bx,bz,sy,s,lat,lon,hw,false);}
 
     private void placeLinearBarrier(ChunkAccess chunk,
             BlockPos.MutableBlockPos pos,
@@ -3213,8 +5349,11 @@ public boolean generateStructuresFromList(
             OsmStructureIndex.OsmStructure s,
             double lat,double lon,
             BlockState blk,int h){
+        if(s.underground||s.indoorUpperLevel)return;
         if(s.distanceToLine(lat,lon)>0.8)return;
-        if(hasBuildingAbove(chunk,pos,bx,bz,sy))return;
+        if(isInsideAboveGroundBuilding(lat,lon)
+                ||hasBuildingAbove(chunk,pos,bx,bz,sy))
+            return;
         for(int y=1;y<=h;y++){
             pos.set(bx,sy+y,bz);
             setOwned(chunk, pos,blk,false);}}
@@ -3225,7 +5364,7 @@ public boolean generateStructuresFromList(
 
     private boolean countsForTreeTransportCheck(
             OsmStructureIndex.OsmStructure s){
-        if(s==null)return false;
+        if(s==null||s.tunnel||s.underground)return false;
         return s.type==OsmStructureIndex
                 .StructureType.ROAD
             ||s.type==OsmStructureIndex
@@ -3384,79 +5523,206 @@ public boolean generateStructuresFromList(
     private void placePark(ChunkAccess c,
             BlockPos.MutableBlockPos p,
             int bx,int bz,int sy,
+            OsmStructureIndex.OsmStructure s,
             double lat,double lon,
             List<OsmStructureIndex.OsmStructure> roads,
             List<OsmStructureIndex.OsmStructure>
             bridges){
-        if(hasBuildingAbove(c,p,bx,bz,sy))return;
-        int h=TerraDensityFunctions.blockHash(bx,bz);
+        if(isInsideAboveGroundBuilding(lat,lon)
+                ||hasBuildingAbove(c,p,bx,bz,sy))return;
         p.set(bx,sy,bz);
+        if(c.getBlockState(p).isAir())return;
+        String sub=(s!=null&&s.subType!=null)?s.subType:"park";
+        // Carto Description rule:
+        // - pitch / fairway / green / track: clean mowed sports turf, zero trees or random patterns.
+        // - marketplace: clean paved square.
+        if("marketplace".equals(sub)){
+            BlockState pave=(s.surface!=null&&!s.surface.isEmpty())
+                ?roadSurf("pedestrian",s.surface):STONE_BRICK;
+            setOwned(c,p,pave,false);
+            clearSafe(c,p,bx,bz,sy,1);
+            return;
+        }
         setOwned(c, p,GRASS_BLOCK,false);
+        if("pitch".equals(sub)){
+            clearSafe(c,p,bx,bz,sy,2);
+            return;
+        }
+        int h=TerraDensityFunctions.blockHash(bx,bz);
+        if(s!=null&&s.type==OsmStructureIndex.StructureType.GARDEN){
+            int gk=h%18;
+            if(gk<4){
+                p.set(bx,sy+1,bz);
+                setOwned(c,p,pickF(h),false);
+            }else if(gk<7){
+                p.set(bx,sy+1,bz);
+                setOwned(c,p,SHORT_GRASS,false);
+            }else if(gk==7){
+                placeSpeciesTree(c,p,bx,bz,sy,h,lat,lon,roads,bridges,"broadleaved");
+            }
+            return;
+        }
         int pk=h%40;
-        if(pk<3){
+        if(pk<2){
             p.set(bx,sy+1,bz);
             setOwned(c, p,pickF(h),false);}
-        else if(pk<8){
+        else if(pk<7){
             p.set(bx,sy+1,bz);
             setOwned(c, p,SHORT_GRASS,false);}
         else if(pk==8)
-            placeTree(c,p,bx,bz,sy,h,lat,lon,
-                roads,bridges);}
+            placeSpeciesTree(c,p,bx,bz,sy,h,lat,lon,
+                roads,bridges,"mixed");}
 
     private void placeFarmland(ChunkAccess c,
             BlockPos.MutableBlockPos p,
-            int bx,int bz,int sy){
-        if(hasBuildingAbove(c,p,bx,bz,sy))return;
-        int h=TerraDensityFunctions.blockHash(bx,bz);
+            int bx,int bz,int sy,
+            OsmStructureIndex.OsmStructure s,
+            double lat,double lon,
+            List<OsmStructureIndex.OsmStructure> roads,
+            List<OsmStructureIndex.OsmStructure> bridges){
+        if(isInsideAboveGroundBuilding(lat,lon)
+                ||hasBuildingAbove(c,p,bx,bz,sy))return;
         p.set(bx,sy,bz);
-        setOwned(c, p,FARMLAND_BLOCK,false);
-        if(h%4!=0){
-            p.set(bx,sy+1,bz);
-            setOwned(c, p,WHEAT_BLOCK,false);}}
+        if(c.getBlockState(p).isAir())return;
+        String sub=(s!=null&&s.subType!=null)?s.subType:"farmland";
+        int h=TerraDensityFunctions.blockHash(bx,bz);
+        switch(sub){
+            case "orchard"->{
+                // Carto Description: "planted trees or shrubs maintained for food production"
+                setOwned(c,p,GRASS_BLOCK,false);
+                if(Math.floorMod(bx,5)==2&&Math.floorMod(bz,5)==2){
+                    placeOrchardTree(c,p,bx,bz,sy,h,lat,lon,roads,bridges);
+                }else if(h%7==0){
+                    p.set(bx,sy+1,bz);
+                    setOwned(c,p,SHORT_GRASS,false);
+                }
+            }
+            case "vineyard"->{
+                // Carto Description: "a piece of land where grapes are grown"
+                setOwned(c,p,GRASS_BLOCK,false);
+                if(Math.floorMod(bz,3)==0&&!shouldBlockTreeAt(lat,lon,roads,bridges)){
+                    p.set(bx,sy+1,bz);
+                    setOwned(c,p,Math.floorMod(bx,4)==0?OAK_FENCE:OAK_LEAVES,false);
+                }
+            }
+            case "plant_nursery"->{
+                // Carto Description: "live plants and trees grown for sale"
+                setOwned(c,p,Blocks.PODZOL.defaultBlockState(),false);
+                if(h%5==0){
+                    p.set(bx,sy+1,bz);
+                    setOwned(c,p,OAK_LEAVES,false);
+                }else if(h%7==0){
+                    p.set(bx,sy+1,bz);
+                    setOwned(c,p,pickF(h),false);
+                }
+            }
+            case "farmyard"->{
+                // Carto Description: "area of land with farm buildings (barnyard, courtyard)"
+                setOwned(c,p,Blocks.COARSE_DIRT.defaultBlockState(),false);
+                clearSafe(c,p,bx,bz,sy,1);
+            }
+            default->{
+                // Carto Description: "tillage (arable land used for growing crops)"
+                setOwned(c,p,FARMLAND_BLOCK,false);
+                int polySeed=s!=null?hashOsmId(s.osmId):0;
+                BlockState crop=switch(Math.floorMod(polySeed,3)){
+                    case 0->WHEAT_BLOCK;
+                    case 1->Blocks.CARROTS.defaultBlockState();
+                    default->Blocks.POTATOES.defaultBlockState();
+                };
+                if(h%6!=0){
+                    p.set(bx,sy+1,bz);
+                    setOwned(c,p,crop,false);
+                }
+            }
+        }}
 
     private void placeForest(ChunkAccess c,
             BlockPos.MutableBlockPos p,
             int bx,int bz,int sy,
+            OsmStructureIndex.OsmStructure s,
             double lat,double lon,
             List<OsmStructureIndex.OsmStructure> roads,
             List<OsmStructureIndex.OsmStructure>
             bridges){
-        if(hasBuildingAbove(c,p,bx,bz,sy))return;
-        int h=TerraDensityFunctions.blockHash(bx,bz);
+        if(isInsideAboveGroundBuilding(lat,lon)
+                ||hasBuildingAbove(c,p,bx,bz,sy))return;
         p.set(bx,sy,bz);
-        setOwned(c, p,GRASS_BLOCK,false);
-        if(h%7==0)placeTree(c,p,bx,bz,sy,h,lat,lon,
-            roads,bridges);
+        if(c.getBlockState(p).isAir())return;
+        String leafType=(s!=null&&s.rawTags!=null)?s.rawTags.get("leaf_type"):null;
+        if(leafType==null||leafType.isBlank()){
+            double temp=sampleClimateTemp(lat,lon);
+            leafType=temp<5.5?"needleleaved":(temp<11.0?"mixed":"broadleaved");
+        }
+        int h=TerraDensityFunctions.blockHash(bx,bz);
+        boolean conifer="needleleaved".equalsIgnoreCase(leafType);
+        setOwned(c, p,(conifer&&h%5==0)?Blocks.PODZOL.defaultBlockState():GRASS_BLOCK,false);
+        if(h%7==0)placeSpeciesTree(c,p,bx,bz,sy,h,lat,lon,
+            roads,bridges,leafType);
         else if(h%4==0){
             p.set(bx,sy+1,bz);
-            setOwned(c, p,SHORT_GRASS,false);}}
+            setOwned(c, p,conifer?Blocks.FERN.defaultBlockState():SHORT_GRASS,false);}}
 
     private void placeMeadow(ChunkAccess c,
             BlockPos.MutableBlockPos p,
-            int bx,int bz,int sy){
+            int bx,int bz,int sy,
+            OsmStructureIndex.OsmStructure s){
         if(hasBuildingAbove(c,p,bx,bz,sy))return;
-        int h=TerraDensityFunctions.blockHash(bx,bz);
         p.set(bx,sy,bz);
-        setOwned(c, p,GRASS_BLOCK,false);
-        if(h%5==0){
-            p.set(bx,sy+1,bz);
-            setOwned(c, p,SHORT_GRASS,false);}
-        else if(h%12==0){
-            p.set(bx,sy+1,bz);
-            setOwned(c, p,pickF(h),false);}}
+        if(c.getBlockState(p).isAir())return;
+        String sub=(s!=null&&s.subType!=null)?s.subType:"meadow";
+        int h=TerraDensityFunctions.blockHash(bx,bz);
+        switch(sub){
+            case "scrub","heath"->{
+                // Carto Description: "uncultivated land covered with bushes, shrubs or stunted trees"
+                setOwned(c,p,h%6==0?Blocks.COARSE_DIRT.defaultBlockState():GRASS_BLOCK,false);
+                if(h%9==0){
+                    p.set(bx,sy+1,bz);
+                    setOwned(c,p,"heath".equals(sub)?SPRUCE_LEAVES:OAK_LEAVES,false);
+                }else if(h%5==0){
+                    p.set(bx,sy+1,bz);
+                    setOwned(c,p,SHORT_GRASS,false);
+                }
+            }
+            case "flowerbed"->{
+                // Carto Description: "area designated for flowers"
+                setOwned(c,p,GRASS_BLOCK,false);
+                if(h%3!=0){
+                    p.set(bx,sy+1,bz);
+                    setOwned(c,p,pickF(h),false);
+                }
+            }
+            case "cemetery","grave_yard"->{
+                // Carto Description: "place for burials"
+                setOwned(c,p,GRASS_BLOCK,false);
+                if(Math.floorMod(bx,4)==1&&Math.floorMod(bz,5)==2&&h%3!=0){
+                    p.set(bx,sy+1,bz);
+                    setOwned(c,p,STONE_WALL,false);
+                }
+            }
+            default->{
+                setOwned(c,p,GRASS_BLOCK,false);
+                if(h%5==0){
+                    p.set(bx,sy+1,bz);
+                    setOwned(c,p,SHORT_GRASS,false);
+                }else if("meadow".equals(sub)&&h%16==0){
+                    p.set(bx,sy+1,bz);
+                    setOwned(c,p,pickF(h),false);
+                }
+            }
+        }}
 
     private void placeParking(ChunkAccess c,
             BlockPos.MutableBlockPos p,
-            int bx,int bz,int sy){
+            int bx,int bz,int sy,
+            OsmStructureIndex.OsmStructure s){
         if(hasBuildingAbove(c,p,bx,bz,sy))return;
-        int h=TerraDensityFunctions.blockHash(bx,bz);
+        BlockState surf=(s!=null&&s.surface!=null&&!s.surface.isEmpty())
+            ?roadSurf("service",s.surface):PARKING_BLOCK;
         p.set(bx,sy,bz);
-        setOwned(c, p,PARKING_BLOCK,false);
-        clearSafe(c,p,bx,bz,sy,1);
-        if(h%8==0&&markingsExistNow()){
-            p.set(bx,sy,bz);
-            setOwned(c, p,
-                ROAD_MARKING_WHITE,false);}}
+        // Clean solid parking surface matching Carto Description — zero h%8 white polka-dots!
+        setOwned(c, p,surf,false);
+        clearSafe(c,p,bx,bz,sy,1);}
 
     private void placeStreetLamp(ChunkAccess c,
             BlockPos.MutableBlockPos p,
@@ -3497,18 +5763,443 @@ public boolean generateStructuresFromList(
             p.set(bx,sy+5,bz);
             setOwned(c, p,SEA_LANTERN,false);}}
 
+    private BuildingStyle applyTagMappingOverrides(
+            BuildingStyle base,
+            OsmStructureIndex.OsmStructure s) {
+        if (s == null || s.rawTags == null || s.rawTags.isEmpty()) return base;
+        BlockState wall = OsmBlockMappingRegistry.resolveTagOverride(
+            OsmBlockMappingRegistry.ROLE_BUILDING_WALL, s.rawTags);
+        BlockState roof = OsmBlockMappingRegistry.resolveTagOverride(
+            OsmBlockMappingRegistry.ROLE_BUILDING_ROOF, s.rawTags);
+        BlockState floor = OsmBlockMappingRegistry.resolveTagOverride(
+            OsmBlockMappingRegistry.ROLE_BUILDING_FLOOR, s.rawTags);
+        BlockState found = OsmBlockMappingRegistry.resolveTagOverride(
+            OsmBlockMappingRegistry.ROLE_BUILDING_FOUNDATION, s.rawTags);
+        if (wall == null && roof == null && floor == null && found == null) return base;
+        return new BuildingStyle(
+            wall != null ? wall : base.wall(),
+            base.wallAccent(),
+            base.cornerPillar(),
+            floor != null ? floor : base.floor(),
+            base.ceiling(),
+            roof != null ? roof : base.roof(),
+            base.windowBlock(),
+            base.doorLower(),
+            base.doorUpper(),
+            found != null ? found : base.foundation(),
+            base.interiorLight(),
+            base.stepBlock(),
+            base.roofType());
+    }
+
+    private boolean isMappedEntranceDoor(
+            double lat, double lon,
+            OsmStructureIndex.OsmStructure s) {
+        if (s == null || s.entranceNodes == null || s.entranceNodes.length == 0) return false;
+        double cos = Math.cos(Math.toRadians(lat));
+        for (OsmStructureIndex.OsmNode e : s.entranceNodes) {
+            double dLat = (lat - e.lat) * 111320.0;
+            double dLon = (lon - e.lon) * 111320.0 * cos;
+            if (dLat * dLat + dLon * dLon <= 1.56) { // <= 1.25m from OSM entrance=* node
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private double[] wayUnitTangentWorld(
+            OsmStructureIndex.OsmStructure way,
+            double lat, double lon) {
+        if (way == null || way.nodes == null || way.nodes.length < 2) {
+            return new double[]{1.0, 0.0};
+        }
+        int bestSeg = 0;
+        double bestD2 = Double.MAX_VALUE;
+        double cos = Math.cos(Math.toRadians(lat));
+        double qx = lon * 111320.0 * cos;
+        double qz = -lat * 111320.0;
+        for (int i = 0; i < way.nodes.length - 1; i++) {
+            double ax = way.nodes[i].lon * 111320.0 * cos;
+            double az = -way.nodes[i].lat * 111320.0;
+            double bx = way.nodes[i + 1].lon * 111320.0 * cos;
+            double bz = -way.nodes[i + 1].lat * 111320.0;
+            double vx = bx - ax, vz = bz - az;
+            double len2 = vx * vx + vz * vz;
+            double t = len2 > 1e-9 ? Math.max(0.0, Math.min(1.0, ((qx - ax) * vx + (qz - az) * vz) / len2)) : 0.0;
+            double dx = qx - (ax + t * vx), dz = qz - (az + t * vz);
+            double d2 = dx * dx + dz * dz;
+            if (d2 < bestD2) {
+                bestD2 = d2;
+                bestSeg = i;
+            }
+        }
+        OsmStructureIndex.OsmNode n0 = way.nodes[bestSeg];
+        OsmStructureIndex.OsmNode n1 = way.nodes[bestSeg + 1];
+        double dx, dz;
+        if (tdf != null) {
+            double[] p0 = tdf.fromGeo(n0.lat, n0.lon);
+            double[] p1 = tdf.fromGeo(n1.lat, n1.lon);
+            if (p0 != null && p1 != null && Double.isFinite(p0[0]) && Double.isFinite(p1[0])) {
+                dx = p1[0] - p0[0];
+                dz = p1[1] - p0[1];
+            } else {
+                dx = (n1.lon - n0.lon) * 111320.0 * cos;
+                dz = -(n1.lat - n0.lat) * 111320.0;
+            }
+        } else {
+            dx = (n1.lon - n0.lon) * 111320.0 * cos;
+            dz = -(n1.lat - n0.lat) * 111320.0;
+        }
+        double len = Math.hypot(dx, dz);
+        return len > 1e-6 ? new double[]{dx / len, dz / len} : new double[]{1.0, 0.0};
+    }
+
+    private boolean isClearRoadsideCurbCandidate(
+            int candBx, int candBz,
+            double fallbackRefLat, double fallbackRefLon,
+            double rawX, double rawZ,
+            List<OsmStructureIndex.OsmStructure> roads) {
+        double cLat, cLon;
+        if (tdf != null) {
+            double[] geo = tdf.toGeo(candBx, candBz);
+            if (geo == null || Double.isNaN(geo[0]) || Double.isNaN(geo[1])) return false;
+            cLon = geo[0];
+            cLat = geo[1];
+        } else {
+            double cos = Math.max(0.1, Math.cos(Math.toRadians(fallbackRefLat)));
+            cLon = fallbackRefLon + ((candBx + 0.5) - rawX) / (111320.0 * cos);
+            cLat = fallbackRefLat - ((candBz + 0.5) - rawZ) / 111320.0;
+        }
+        if (isInsideAboveGroundBuilding(cLat, cLon) && !isOnlyInsideStationOrCanopy(cLat, cLon)) {
+            return false;
+        }
+        if (roads != null) {
+            for (OsmStructureIndex.OsmStructure r : roads) {
+                if (r.indoorUpperLevel) continue;
+                if (r.type != OsmStructureIndex.StructureType.ROAD) continue;
+                double hw = roadHWFor(r) * config.roadWidthScale;
+                if (r.distanceToLine(cLat, cLon) <= hw - 0.30) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    private int[] resolveCurbsideAnchor(
+            OsmStructureIndex.OsmNode n,
+            double rawX, double rawZ,
+            List<OsmStructureIndex.OsmStructure> roads) {
+        int baseBx = (int) Math.floor(rawX);
+        int baseBz = (int) Math.floor(rawZ);
+        if (roads == null || roads.isEmpty()) return new int[]{baseBx, baseBz};
+
+        OsmStructureIndex.OsmStructure primaryRoad = null;
+        OsmStructureIndex.OsmStructure crossingRoad = null;
+        double bestDist = Double.MAX_VALUE;
+        for (OsmStructureIndex.OsmStructure r : roads) {
+            if (r.indoorUpperLevel) continue;
+            if (r.type != OsmStructureIndex.StructureType.ROAD) continue;
+            double hw = roadHWFor(r) * config.roadWidthScale;
+            double d = r.distanceToLine(n.lat, n.lon);
+            if (d <= hw - 0.25) {
+                if (d < bestDist) {
+                    crossingRoad = primaryRoad;
+                    primaryRoad = r;
+                    bestDist = d;
+                } else if (crossingRoad == null) {
+                    crossingRoad = r;
+                }
+            }
+        }
+        if (primaryRoad == null) {
+            return new int[]{baseBx, baseBz};
+        }
+
+        double hw0 = roadHWFor(primaryRoad) * config.roadWidthScale;
+        double hw1 = crossingRoad != null ? roadHWFor(crossingRoad) * config.roadWidthScale : hw0;
+        double[] tan = wayUnitTangentWorld(primaryRoad, n.lat, n.lon);
+        double tx = tan[0], tz = tan[1];
+        double nx = -tz, nz = tx;
+
+        double side1 = hw0 + 1.25;
+        double along1 = hw1 + 1.25;
+        double side2 = hw0 + 2.35;
+        double along2 = hw1 + 2.35;
+        double[][] offsets = new double[][]{
+            { nx * side1,  nz * side1},
+            {-nx * side1, -nz * side1},
+            { tx * along1 + nx * side1,  tz * along1 + nz * side1},
+            {-tx * along1 + nx * side1, -tz * along1 + nz * side1},
+            { tx * along1 - nx * side1,  tz * along1 - nz * side1},
+            {-tx * along1 - nx * side1, -tz * along1 - nz * side1},
+            { tx * along2 + nx * side2,  tz * along2 + nz * side2},
+            {-tx * along2 + nx * side2, -tz * along2 + nz * side2},
+            { tx * along2 - nx * side2,  tz * along2 - nz * side2},
+            {-tx * along2 - nx * side2, -tz * along2 - nz * side2}
+        };
+        for (double[] off : offsets) {
+            int cBx = (int) Math.floor(rawX + off[0]);
+            int cBz = (int) Math.floor(rawZ + off[1]);
+            if (isClearRoadsideCurbCandidate(cBx, cBz, n.lat, n.lon, rawX, rawZ, roads)) {
+                return new int[]{cBx, cBz};
+            }
+        }
+        return new int[]{
+            (int) Math.floor(rawX + nx * side1),
+            (int) Math.floor(rawZ + nz * side1)
+        };
+    }
+
+    private Direction parseExplicitOsmDirection(Map<String, String> tags) {
+        if (tags == null || tags.isEmpty()) return null;
+        String raw = tags.get("direction");
+        if (raw == null || raw.isBlank()) return null;
+        String norm = raw.trim().toUpperCase(java.util.Locale.ROOT);
+        switch (norm) {
+            case "N", "NORTH", "NNE", "NNW": return Direction.NORTH;
+            case "E", "EAST", "ENE", "ESE", "NE", "SE": return Direction.EAST;
+            case "S", "SOUTH", "SSE", "SSW": return Direction.SOUTH;
+            case "W", "WEST", "WNW", "WSW", "NW", "SW": return Direction.WEST;
+            default: break;
+        }
+        try {
+            double deg = Double.parseDouble(norm);
+            double wrapped = ((deg % 360.0) + 360.0) % 360.0;
+            if (wrapped >= 315.0 || wrapped < 45.0) return Direction.NORTH;
+            if (wrapped < 135.0) return Direction.EAST;
+            if (wrapped < 225.0) return Direction.SOUTH;
+            return Direction.WEST;
+        } catch (NumberFormatException ignored) {
+            return null;
+        }
+    }
+
+    private Direction resolveNodeWayFacing(
+            OsmStructureIndex.OsmStructure nodeStruct,
+            double lat, double lon,
+            List<OsmStructureIndex.OsmStructure> roads,
+            List<OsmStructureIndex.OsmStructure> railways,
+            boolean useRailways) {
+        Direction explicit = parseExplicitOsmDirection(nodeStruct.rawTags);
+        if (explicit != null) return explicit;
+
+        List<OsmStructureIndex.OsmStructure> pool = useRailways ? railways : roads;
+        if (pool == null || pool.isEmpty()) return null;
+
+        OsmStructureIndex.OsmStructure nearest = null;
+        double bestDist = 18.0;
+        for (OsmStructureIndex.OsmStructure w : pool) {
+            if (w == null || w.tunnel || w.underground || w.indoorUpperLevel || w.nodes == null || w.nodes.length < 2) {
+                continue;
+            }
+            double d = w.distanceToLine(lat, lon);
+            if (d < bestDist) {
+                bestDist = d;
+                nearest = w;
+            }
+        }
+        if (nearest == null) return null;
+
+        double cos = Math.cos(Math.toRadians(lat));
+        double qx, qz;
+        boolean useTdf = false;
+        if (tdf != null) {
+            double[] qxy = tdf.fromGeo(lat, lon);
+            if (qxy != null && Double.isFinite(qxy[0]) && Double.isFinite(qxy[1])) {
+                qx = qxy[0];
+                qz = qxy[1];
+                useTdf = true;
+            } else {
+                qx = lon * 111320.0 * cos;
+                qz = -lat * 111320.0;
+            }
+        } else {
+            qx = lon * 111320.0 * cos;
+            qz = -lat * 111320.0;
+        }
+        double bestVx = 0.0, bestVz = 0.0, bestSegD2 = Double.MAX_VALUE;
+        for (int i = 0; i < nearest.nodes.length - 1; i++) {
+            double ax, az, bx2, bz2;
+            if (useTdf) {
+                double[] p0 = tdf.fromGeo(nearest.nodes[i].lat, nearest.nodes[i].lon);
+                double[] p1 = tdf.fromGeo(nearest.nodes[i + 1].lat, nearest.nodes[i + 1].lon);
+                if (p0 != null && p1 != null && Double.isFinite(p0[0]) && Double.isFinite(p1[0])) {
+                    ax = p0[0]; az = p0[1];
+                    bx2 = p1[0]; bz2 = p1[1];
+                } else {
+                    ax = nearest.nodes[i].lon * 111320.0 * cos;
+                    az = -nearest.nodes[i].lat * 111320.0;
+                    bx2 = nearest.nodes[i + 1].lon * 111320.0 * cos;
+                    bz2 = -nearest.nodes[i + 1].lat * 111320.0;
+                }
+            } else {
+                ax = nearest.nodes[i].lon * 111320.0 * cos;
+                az = -nearest.nodes[i].lat * 111320.0;
+                bx2 = nearest.nodes[i + 1].lon * 111320.0 * cos;
+                bz2 = -nearest.nodes[i + 1].lat * 111320.0;
+            }
+            double sx = bx2 - ax, sz = bz2 - az;
+            double len2 = sx * sx + sz * sz;
+            double t = len2 > 1e-9 ? Math.max(0.0, Math.min(1.0, ((qx - ax) * sx + (qz - az) * sz) / len2)) : 0.0;
+            double px = ax + t * sx, pz = az + t * sz;
+            double vx = px - qx, vz = pz - qz;
+            double d2 = vx * vx + vz * vz;
+            if (d2 < bestSegD2) {
+                bestSegD2 = d2;
+                bestVx = vx;
+                bestVz = vz;
+            }
+        }
+        if (bestSegD2 < 0.16) {
+            double[] tan = wayUnitTangentWorld(nearest, lat, lon);
+            bestVx = -tan[1];
+            bestVz = tan[0];
+        }
+        if (Math.abs(bestVx) >= Math.abs(bestVz)) {
+            return bestVx >= 0.0 ? Direction.EAST : Direction.WEST;
+        }
+        return bestVz >= 0.0 ? Direction.SOUTH : Direction.NORTH;
+    }
+
+    private BlockState orientNodeBlockState(BlockState st, Direction facingTowardWay) {
+        if (st == null || facingTowardWay == null) return st;
+        if (st.getBlock() instanceof StairBlock) {
+            // Minecraft StairBlock.FACING is the raised backrest side; opposite faces the path!
+            return st.setValue(StairBlock.FACING, facingTowardWay.getOpposite());
+        }
+        if (st.hasProperty(net.minecraft.world.level.block.HorizontalDirectionalBlock.FACING)) {
+            return st.setValue(net.minecraft.world.level.block.HorizontalDirectionalBlock.FACING, facingTowardWay);
+        }
+        return st;
+    }
+
+    private void placeNodeFeature(
+            ChunkAccess c,
+            BlockPos.MutableBlockPos p,
+            int bx, int bz, int sy,
+            OsmStructureIndex.OsmStructure s,
+            double lat, double lon,
+            List<OsmStructureIndex.OsmStructure> roads,
+            List<OsmStructureIndex.OsmStructure> railways) {
+        if (s == null || s.nodes == null || s.nodes.length == 0) return;
+        OsmBlockMappingRegistry.NodePrefabRule rule =
+            OsmBlockMappingRegistry.resolveNodePrefab(s.rawTags);
+        if (rule == null) return;
+
+        // Exact 1x1 block anchor (with smart curb-sliding for traffic signals on road centerlines
+        // and ballast-shoulder offset for rail switches so rail tracks remain unbroken).
+        OsmStructureIndex.OsmNode n = s.nodes[0];
+        double rawX, rawZ;
+        boolean hasTdf = false;
+        if (tdf != null) {
+            double[] xy = tdf.fromGeo(n.lat, n.lon);
+            if (xy != null && Double.isFinite(xy[0]) && Double.isFinite(xy[1])) {
+                rawX = xy[0];
+                rawZ = xy[1];
+                hasTdf = true;
+            } else {
+                rawX = (bx + 0.5) - (lon - n.lon) * 111320.0 * Math.cos(Math.toRadians(lat));
+                rawZ = (bz + 0.5) + (lat - n.lat) * 111320.0;
+            }
+        } else {
+            rawX = (bx + 0.5) - (lon - n.lon) * 111320.0 * Math.cos(Math.toRadians(lat));
+            rawZ = (bz + 0.5) + (lat - n.lat) * 111320.0;
+        }
+
+        int targetBx = (int) Math.floor(rawX);
+        int targetBz = (int) Math.floor(rawZ);
+        if (rule.snapToRoadsideCurb()) {
+            int[] curb = resolveCurbsideAnchor(n, rawX, rawZ, roads);
+            targetBx = curb[0];
+            targetBz = curb[1];
+        } else if ("rail_switch".equalsIgnoreCase(rule.subType()) && railways != null) {
+            for (OsmStructureIndex.OsmStructure rw : railways) {
+                if (rw.distanceToLine(n.lat, n.lon) < 0.85) {
+                    double[] tan = wayUnitTangentWorld(rw, n.lat, n.lon);
+                    targetBx = (int) Math.floor(rawX - tan[1] * 1.35);
+                    targetBz = (int) Math.floor(rawZ + tan[0] * 1.35);
+                    break;
+                }
+            }
+        }
+
+        if (hasTdf || rule.snapToRoadsideCurb() || "rail_switch".equalsIgnoreCase(rule.subType())) {
+            if (bx != targetBx || bz != targetBz) return;
+        } else {
+            double dL = (lat - n.lat) * 111320.0;
+            double dN = (lon - n.lon) * 111320.0 * Math.cos(Math.toRadians(lat));
+            if (dL * dL + dN * dN > 0.56) return;
+        }
+
+        boolean allowInStationOrCanopy = rule.allowOnRailway()
+            || "subway_entrance_marker".equalsIgnoreCase(rule.subType())
+            || isOnlyInsideStationOrCanopy(lat, lon);
+        if (allowInStationOrCanopy) {
+            if (isBlockedBySolidBuildingAt(c, p, bx, bz, sy, lat, lon)) return;
+        } else {
+            if (isInsideAboveGroundBuilding(lat, lon) || hasBuildingAbove(c, p, bx, bz, sy)) return;
+        }
+
+        if (rule.avoidRoadCarriageway() && !rule.snapToRoadsideCurb() && roads != null) {
+            for (OsmStructureIndex.OsmStructure r : roads) {
+                if (r.indoorUpperLevel) continue;
+                if (r.type != OsmStructureIndex.StructureType.ROAD) continue;
+                double hw = roadHWFor(r) * config.roadWidthScale;
+                if (r.distanceToLine(lat, lon) <= hw - 0.35) {
+                    return;
+                }
+            }
+        }
+        if (!rule.allowOnRailway() && railways != null) {
+            for (OsmStructureIndex.OsmStructure r : railways) {
+                if (r.distanceToLine(lat, lon) <= 1.2) return;
+            }
+        }
+        List<BlockState> stack = rule.verticalStates();
+        if (stack.isEmpty()) return;
+
+        int baseY = sy + 1;
+        if (!rule.allowOnRailway()) {
+            p.set(bx, sy + 1, bz);
+            BlockState atSy1 = c.getBlockState(p);
+            if (atSy1 == PLATFORM_SURFACE
+                    || (isOnlyInsideStationOrCanopy(lat, lon) && isBuildingBlock(atSy1))) {
+                baseY = sy + 2;
+            }
+        }
+
+        Direction wayFacing = rule.autoOrientToWay()
+            ? resolveNodeWayFacing(s, lat, lon, roads, railways, rule.allowOnRailway())
+            : null;
+
+        if (rule.groundPadState() != null && baseY - 1 >= c.getMinBuildHeight()) {
+            p.set(bx, baseY - 1, bz);
+            setOwned(c, p, rule.groundPadState(), false);
+        }
+        int my = c.getMaxBuildHeight() - 2;
+        for (int i = 0; i < stack.size(); i++) {
+            int y = baseY + i;
+            if (y > my) break;
+            p.set(bx, y, bz);
+            setOwned(c, p, orientNodeBlockState(stack.get(i), wayFacing), false);
+        }
+    }
+
     // ================================================================
     // EXTENDED COVERAGE PLACEMENT
     // (natural / man_made / aeroway / power / leisure extras)
     // ================================================================
 
-    /** natural=beach|sand — sand surface. */
+    /** natural=beach|sand|mud, golf=bunker — sand or mud surface. */
     private void placeSand(ChunkAccess c,
             BlockPos.MutableBlockPos p,
-            int bx,int bz,int sy){
+            int bx,int bz,int sy,
+            OsmStructureIndex.OsmStructure s){
         if(hasBuildingAbove(c,p,bx,bz,sy))return;
         p.set(bx,sy,bz);
-        setOwned(c, p,SAND_BLOCK,false);}
+        String sub=(s!=null&&s.subType!=null)?s.subType:"sand";
+        setOwned(c, p,"mud".equals(sub)?Blocks.MUD.defaultBlockState():SAND_BLOCK,false);}
 
     /** natural=bare_rock|scree|shingle, landuse=quarry. */
     private void placeRock(ChunkAccess c,
@@ -3600,64 +6291,344 @@ public boolean generateStructuresFromList(
             if(!c.getBlockState(p).isAir())
                 setOwned(c, p,AIR,false);}}
 
-    /** man_made towers, tanks, chimneys, masts (node or small way). */
+    /** Type-3 3D landmarks: towers, statues, obelisks, fountains, windmills,
+     *  wind turbines, water/cooling towers, lighthouses, city gates, cranes. */
     private void placeTower(ChunkAccess c,
             BlockPos.MutableBlockPos p,
             int bx,int bz,int sy,
             OsmStructureIndex.OsmStructure s,
             double lat,double lon){
-        // Areas (e.g. storage tanks mapped as ways) fill their
-        // polygon; node features build at the node position.
-        double r;
+        if(s.nodes==null||s.nodes.length==0)return;
+        if(hasBuildingAbove(c,p,bx,bz,sy))return;
+        String st=s.subType!=null?s.subType:"tower";
+        int my=c.getMaxBuildHeight()-2;
+
+        // Compute center (cLat, cLon) and signed offset in metres (dEast, dNorth)
+        double cLat,cLon;
+        if(s.isArea&&s.nodes.length>=3){
+            cLat=(s.minLat+s.maxLat)*0.5;
+            cLon=(s.minLon+s.maxLon)*0.5;
+        }else{
+            cLat=s.nodes[0].lat;
+            cLon=s.nodes[0].lon;
+        }
+        double cosLat=Math.max(0.1,Math.cos(Math.toRadians(cLat)));
+        double dNorth=(lat-cLat)*111320.0;
+        double dEast=(lon-cLon)*111320.0*cosLat;
+        double r=Math.hypot(dEast,dNorth);
+
+        // Ornamental fountain (area or node)
+        if("fountain".equals(st)){
+            boolean inBasin=(s.isArea&&s.nodes.length>=3)?s.containsPoint(lat,lon):(r<=2.6);
+            if(!inBasin)return;
+            // Clear any park grass/flowers/trees planted in Pass 1 above the fountain basin
+            for(int cy=sy+1;cy<=Math.min(my,sy+9);cy++){
+                p.set(bx,cy,bz);
+                BlockState ex=c.getBlockState(p);
+                if(isNaturalCanopyOrPlantBlock(ex)||ex.is(Blocks.DANDELION)||ex.is(Blocks.POPPY)
+                        ||ex.is(Blocks.CORNFLOWER)||ex.is(Blocks.ALLIUM)||ex.is(Blocks.AZURE_BLUET)){
+                    setOwned(c,p,AIR,false);
+                }
+            }
+            double ed=(s.isArea&&s.nodes.length>=3)?edgeDistMeters(lat,lon,s):(2.6-r);
+            if(ed<0.9){
+                p.set(bx,sy,bz);setOwned(c,p,STONE_BRICK,false);
+                p.set(bx,sy+1,bz);setOwned(c,p,STONE_BRICK,false);
+            }else if(r<0.85){
+                p.set(bx,sy,bz);setOwned(c,p,STONE_BRICK,false);
+                p.set(bx,sy+1,bz);setOwned(c,p,QUARTZ_PILLAR,false);
+                p.set(bx,sy+2,bz);setOwned(c,p,QUARTZ_PILLAR,false);
+                if(sy+3<=my){p.set(bx,sy+3,bz);setOwned(c,p,WATER_BLOCK,false);}
+            }else{
+                p.set(bx,sy,bz);setOwned(c,p,POOL_RIM,false);
+                p.set(bx,sy+1,bz);setOwned(c,p,WATER_BLOCK,false);
+            }
+            return;
+        }
+
+        // Statue / memorial (stepped plinth + pedestal + bronze/dark-metal/stone figure)
+        if("statue".equals(st)||"memorial".equals(st)){
+            boolean areaMonument=s.isArea&&s.nodes.length>=3;
+            if(areaMonument){
+                if(!s.containsPoint(lat,lon))return;
+            }else{
+                if(Math.abs(dEast)>1.6||Math.abs(dNorth)>1.6)return;
+            }
+            int hgt=s.resolvedHeightBlocks();
+            if(hgt<=0)hgt="statue".equals(st)?6:4;
+            hgt=Math.max(3,Math.min(18,hgt));
+            String mat=s.material!=null?s.material.toLowerCase(java.util.Locale.ROOT):"";
+            BlockState fig;
+            if(mat.contains("bronze")||mat.contains("copper")||mat.contains("brass")){
+                fig=Blocks.OXIDIZED_COPPER.defaultBlockState();
+            }else if(mat.contains("metal")||mat.contains("iron")||mat.contains("steel")||mat.contains("lead")){
+                fig=Blocks.POLISHED_DEEPSLATE.defaultBlockState();
+            }else if(mat.contains("gold")||mat.contains("gilt")){
+                fig=Blocks.GOLD_BLOCK.defaultBlockState();
+            }else if(mat.contains("marble")||mat.contains("limestone")){
+                fig=QUARTZ;
+            }else if(mat.contains("sandstone")){
+                fig=Blocks.SMOOTH_SANDSTONE.defaultBlockState();
+            }else{
+                fig=Blocks.CHISELED_STONE_BRICKS.defaultBlockState();
+            }
+            for(int cy=sy+1;cy<=Math.min(my,sy+hgt+4);cy++){
+                p.set(bx,cy,bz);
+                BlockState ex=c.getBlockState(p);
+                if(isNaturalCanopyOrPlantBlock(ex)||ex.is(Blocks.DANDELION)||ex.is(Blocks.POPPY)
+                        ||ex.is(Blocks.CORNFLOWER)||ex.is(Blocks.ALLIUM)||ex.is(Blocks.AZURE_BLUET)){
+                    setOwned(c,p,AIR,false);
+                }
+            }
+            // Outer stepped base at sy+1 across full polygon (for area memorials like Jan Hus) or 3x3
+            p.set(bx,sy+1,bz);
+            setOwned(c,p,POLISHED_ANDESITE,false);
+            double ed=areaMonument?edgeDistMeters(lat,lon,s):0.0;
+            if(areaMonument&&ed>=1.1&&sy+2<=my){
+                p.set(bx,sy+2,bz);
+                setOwned(c,p,STONE_BRICK,false);
+            }
+            double coreHalf=areaMonument?1.25:0.75;
+            if(Math.abs(dEast)<=coreHalf&&Math.abs(dNorth)<=coreHalf){
+                int pedTop=Math.max(areaMonument?3:2,hgt/2);
+                for(int y=2;y<=pedTop&&sy+y<=my;y++){
+                    p.set(bx,sy+y,bz);
+                    setOwned(c,p,QUARTZ_PILLAR,false);
+                }
+                if("statue".equals(st)||hgt>=4){
+                    for(int y=pedTop+1;y<=hgt&&sy+y<=my;y++){
+                        p.set(bx,sy+y,bz);
+                        setOwned(c,p,fig,false);
+                    }
+                }
+            }
+            return;
+        }
+
+        // Obelisk (tapered square sandstone/quartz monument + gold pyramidion)
+        if("obelisk".equals(st)||"monument".equals(st)){
+            int hgt=s.resolvedHeightBlocks();
+            if(hgt<=0)hgt="obelisk".equals(st)?15:10;
+            hgt=Math.max(6,Math.min(48,hgt));
+            double baseHalf="obelisk".equals(st)?1.7:2.2;
+            if(Math.abs(dEast)>baseHalf||Math.abs(dNorth)>baseHalf)return;
+            BlockState shaft=(s.material!=null&&s.material.toLowerCase().contains("granite"))
+                ?Blocks.POLISHED_GRANITE.defaultBlockState():Blocks.SMOOTH_SANDSTONE.defaultBlockState();
+            for(int y=1;y<=hgt&&sy+y<=my;y++){
+                double frac=(double)y/hgt;
+                double allow=baseHalf*(1.0-0.65*frac);
+                if(Math.abs(dEast)<=Math.max(0.55,allow)&&Math.abs(dNorth)<=Math.max(0.55,allow)){
+                    p.set(bx,sy+y,bz);
+                    setOwned(c,p,y==hgt?Blocks.GOLD_BLOCK.defaultBlockState():(y<=2?STONE_BRICK:shaft),false);
+                }
+            }
+            return;
+        }
+
+        // Wayside cross / monumental cross
+        if("wayside_cross".equals(st)||"cross".equals(st)){
+            int hgt=s.resolvedHeightBlocks();
+            if(hgt<=0)hgt="cross".equals(st)?8:5;
+            if(Math.abs(dNorth)>0.65||Math.abs(dEast)>1.6)return;
+            if(Math.abs(dEast)<=0.65){
+                for(int y=1;y<=hgt&&sy+y<=my;y++){
+                    p.set(bx,sy+y,bz);
+                    setOwned(c,p,y==1?STONE_BRICK:COBBLESTONE,false);
+                }
+            }else if(sy+hgt-1<=my){
+                p.set(bx,sy+hgt-1,bz);
+                setOwned(c,p,COBBLESTONE,false);
+            }
+            return;
+        }
+
+        // Historic city gate / triumphal arch (twin piers + vaulted arch span)
+        if("city_gate".equals(st)){
+            int hgt=s.resolvedHeightBlocks();
+            if(hgt<=0)hgt=11;
+            boolean inFoot=(s.isArea&&s.nodes.length>=3)
+                ?s.containsPoint(lat,lon)
+                :(Math.abs(dEast)<=4.2&&Math.abs(dNorth)<=2.2);
+            if(!inFoot)return;
+            int archTop=Math.max(4,(int)Math.round(hgt*0.58));
+            boolean inOpening=Math.abs(dEast)<=1.6;
+            for(int y=1;y<=hgt&&sy+y<=my;y++){
+                if(inOpening&&y<=archTop)continue;
+                p.set(bx,sy+y,bz);
+                setOwned(c,p,(y==hgt||y==archTop+1)?Blocks.CHISELED_STONE_BRICKS.defaultBlockState():STONE_BRICK,false);
+            }
+            return;
+        }
+
+        // Windmill (tapered masonry/timber tower + cap + 4 sails on North face)
+        if("windmill".equals(st)){
+            int hgt=s.resolvedHeightBlocks();
+            if(hgt<=0)hgt=14;
+            if(r<=2.8){
+                for(int y=1;y<=hgt&&sy+y<=my;y++){
+                    double rad=2.6-0.8*((double)y/hgt);
+                    if(r<=rad){
+                        p.set(bx,sy+y,bz);
+                        setOwned(c,p,y>=hgt-2?DARK_OAK_PLANKS:(y<=3?BRICK:WHITE_TERRACOTTA),false);
+                    }
+                }
+            }
+            // Sails at North face (dNorth in [1.6 .. 2.8])
+            if(dNorth>=1.5&&dNorth<=2.7&&Math.abs(dEast)<=4.5){
+                int hubY=sy+hgt-2;
+                for(int dy=-4;dy<=4;dy++){
+                    int y=hubY+dy;
+                    if(y<=sy+1||y>my)continue;
+                    if(Math.abs(dEast)<=0.6||(dy==0&&Math.abs(dEast)<=4.5)){
+                        p.set(bx,y,bz);
+                        setOwned(c,p,OAK_FENCE,false);
+                    }else if((Math.abs(dEast)<=1.6&&Math.abs(dy)>=1)||(Math.abs(dy)<=1&&Math.abs(dEast)>=1.0)){
+                        p.set(bx,y,bz);
+                        if(c.getBlockState(p).isAir())setOwned(c,p,WHITE_CONCRETE,false);
+                    }
+                }
+            }
+            return;
+        }
+
+        // Modern 3-blade wind turbine
+        if("wind_turbine".equals(st)){
+            int hgt=s.resolvedHeightBlocks();
+            if(hgt<=0)hgt=32;
+            hgt=Math.max(16,Math.min(72,hgt));
+            if(r<=1.25){
+                for(int y=1;y<=hgt&&sy+y<=my;y++){
+                    if(r<=(y<hgt/3?1.2:0.75)){
+                        p.set(bx,sy+y,bz);
+                        setOwned(c,p,WHITE_CONCRETE,false);
+                    }
+                }
+            }
+            // Nacelle & vertical + diagonal rotor sweep in East-West plane
+            if(Math.abs(dNorth)<=1.2&&Math.abs(dEast)<=8.5){
+                int hubY=Math.min(my-1,sy+hgt);
+                int bladeLen=Math.min(9,Math.max(5,hgt/4));
+                if(Math.abs(dEast)<=0.7){
+                    for(int y=hubY;y<=Math.min(my,hubY+bladeLen);y++){
+                        p.set(bx,y,bz);setOwned(c,p,QUARTZ,false);
+                    }
+                }
+                // Two lower 120-degree blades
+                int diagY=hubY-(int)Math.round(Math.abs(dEast)*0.58);
+                if(Math.abs(dEast)>=0.7&&Math.abs(dEast)<=bladeLen&&diagY>sy+3&&diagY<=my){
+                    p.set(bx,diagY,bz);setOwned(c,p,QUARTZ,false);
+                }
+            }
+            return;
+        }
+
+        // Hyperboloid cooling tower (pinched waist, hollow shell)
+        if("cooling_tower".equals(st)){
+            int hgt=s.resolvedHeightBlocks();
+            if(hgt<=0)hgt=28;
+            double baseR=(s.isArea&&s.nodes.length>=3)
+                ?Math.max(4.5,maxInsetMeters(s)):6.5;
+            if(r>baseR+0.8)return;
+            for(int y=1;y<=hgt&&sy+y<=my;y++){
+                double u=((double)y/hgt-0.65)/0.65;
+                double rad=baseR*(0.68+0.32*u*u);
+                if(Math.abs(r-rad)<=0.85){
+                    p.set(bx,sy+y,bz);
+                    setOwned(c,p,LIGHT_GRAY_CONCRETE,false);
+                }
+            }
+            return;
+        }
+
+        // Elevated water tower (open legs + bulbous upper tank)
+        if("water_tower".equals(st)){
+            int hgt=s.resolvedHeightBlocks();
+            if(hgt<=0)hgt=18;
+            if(r>3.2)return;
+            int tankBot=Math.max(5,(int)Math.round(hgt*0.62));
+            for(int y=1;y<=hgt&&sy+y<=my;y++){
+                if(y<tankBot){
+                    boolean leg=(Math.abs(Math.abs(dEast)-1.4)<0.65&&Math.abs(Math.abs(dNorth)-1.4)<0.65)
+                        ||r<=0.65;
+                    if(leg){
+                        p.set(bx,sy+y,bz);
+                        setOwned(c,p,r<=0.65?POLISHED_ANDESITE:MAST_FRAME,false);
+                    }
+                }else{
+                    double mid=(tankBot+hgt)*0.5;
+                    double half=Math.max(1.5,(hgt-tankBot)*0.5);
+                    double dyNorm=(y-mid)/half;
+                    double rad=3.0*Math.sqrt(Math.max(0.15,1.0-0.65*dyNorm*dyNorm));
+                    if(r<=rad){
+                        p.set(bx,sy+y,bz);
+                        setOwned(c,p,TANK_WALL,false);
+                    }
+                }
+            }
+            return;
+        }
+
+        // Tower crane (lattice mast + horizontal jib)
+        if("crane".equals(st)){
+            int hgt=s.resolvedHeightBlocks();
+            if(hgt<=0)hgt=24;
+            if(Math.abs(dEast)<=0.75&&Math.abs(dNorth)<=0.75){
+                for(int y=1;y<=hgt&&sy+y<=my;y++){
+                    p.set(bx,sy+y,bz);
+                    setOwned(c,p,MAST_FRAME,false);
+                }
+            }
+            if(Math.abs(dNorth)<=0.65&&dEast>=-3.5&&dEast<=9.5&&sy+hgt<=my){
+                p.set(bx,sy+hgt,bz);
+                setOwned(c,p,YELLOW_CONCRETE,false);
+            }
+            return;
+        }
+
+        // Standard towers, lighthouses, chimneys, storage tanks, silos, masts
         boolean inside;
         if(s.isArea&&s.nodes.length>=3){
             inside=s.containsPoint(lat,lon);
-            r=-1;
         }else{
-            if(s.nodes.length==0)return;
-            double cosLat=Math.cos(
-                Math.toRadians(lat));
-            double dL=(lat-s.nodes[0].lat)*111320.0;
-            double dN=(lon-s.nodes[0].lon)
-                *111320.0*cosLat;
-            r=Math.sqrt(dL*dL+dN*dN);
-            String st=s.subType!=null?s.subType:"";
             double rad=switch(st){
                 case "storage_tank","silo"->4.0;
-                case "water_tower","tower",
-                     "communications_tower",
-                     "lighthouse","chimney"->2.0;
-                default->0.6;};       // mast/flagpole: single column
+                case "lighthouse"->2.6;
+                case "tower","bell_tower","observation_tower",
+                     "communications_tower","chimney"->2.0;
+                default->0.6;};
             inside=r<=rad;
         }
         if(!inside)return;
-        if(hasBuildingAbove(c,p,bx,bz,sy))return;
-        String st=s.subType!=null?s.subType:"";
         int hgt=s.resolvedHeightBlocks();
         if(hgt<=0)hgt=switch(st){
             case "communications_tower"->40;
             case "chimney"->25;
-            case "tower","lighthouse"->18;
-            case "water_tower"->14;
+            case "lighthouse"->22;
+            case "bell_tower","observation_tower","tower"->18;
             case "mast"->16;
             case "flagpole"->8;
             case "storage_tank","silo"->10;
             default->12;};
-        int my=c.getMaxBuildHeight()-2;
-        BlockState wall=switch(st){
-            case "storage_tank","silo"->TANK_WALL;
-            case "mast","flagpole",
-                 "communications_tower"->MAST_FRAME;
-            case "chimney"->BRICK;
-            case "lighthouse"->WHITE_CONCRETE;
-            default->TOWER_WALL;};
         for(int y=1;y<=hgt&&sy+y<=my;y++){
-            p.set(bx,sy+y,bz);
-            setOwned(c, p,wall,false);}
-        // beacon on lighthouses and comms towers
-        if((st.equals("lighthouse")
-                ||st.equals("communications_tower"))
-                &&sy+hgt+1<=my){
+            if("lighthouse".equals(st)&&!s.isArea){
+                double taper=2.5-0.8*((double)y/hgt);
+                if(r>taper)continue;
+                p.set(bx,sy+y,bz);
+                BlockState lb=(y>=hgt-2)?GLASS_PANE:(((y/4)%2==0)?WHITE_CONCRETE:RED_CONCRETE);
+                setOwned(c,p,lb,false);
+            }else{
+                BlockState wall=switch(st){
+                    case "storage_tank","silo"->TANK_WALL;
+                    case "mast","flagpole","communications_tower"->MAST_FRAME;
+                    case "chimney"->BRICK;
+                    case "bell_tower"->STONE_BRICK;
+                    default->TOWER_WALL;};
+                p.set(bx,sy+y,bz);
+                setOwned(c,p,wall,false);
+            }
+        }
+        if(("lighthouse".equals(st)||"communications_tower".equals(st))
+                &&r<=1.2&&sy+hgt+1<=my){
             p.set(bx,sy+hgt+1,bz);
             setOwned(c, p,SEA_LANTERN,false);}}
 
@@ -3715,7 +6686,7 @@ public boolean generateStructuresFromList(
         setOwned(c, p,APRON_SURFACE,false);
         clearSafe(c,p,bx,bz,sy,1);}
 
-    /** leisure=swimming_pool — water with a light rim. */
+    /** leisure=swimming_pool|ice_rink — water or ice with a clean rim. */
     private void placePool(ChunkAccess c,
             BlockPos.MutableBlockPos p,
             int bx,int bz,int sy,
@@ -3723,11 +6694,14 @@ public boolean generateStructuresFromList(
             double lat,double lon){
         if(!s.containsPoint(lat,lon))return;
         if(hasBuildingAbove(c,p,bx,bz,sy))return;
+        clearSafe(c,p,bx,bz,sy,8);
         double ed=edgeDistMeters(lat,lon,s);
         p.set(bx,sy,bz);
         if(ed<1.0)
             setOwned(c, p,POOL_RIM,false);
-        else{
+        else if("ice_rink".equals(s.subType)){
+            setOwned(c, p,Blocks.PACKED_ICE.defaultBlockState(),false);
+        }else{
             setOwned(c, p,WATER_BLOCK,false);
             p.set(bx,sy-1,bz);
             setOwned(c, p,POOL_RIM,false);}}
@@ -3738,6 +6712,7 @@ public boolean generateStructuresFromList(
             int bx,int bz,int sy,
             OsmStructureIndex.OsmStructure s,
             double lat,double lon){
+        if(s.indoorUpperLevel)return;
         boolean inside=s.isArea&&s.nodes.length>=3
             ?s.containsPoint(lat,lon)
             :s.distanceToLine(lat,lon)
@@ -3745,10 +6720,11 @@ public boolean generateStructuresFromList(
                     ?Math.min(s.explicitWidth/2.0,6.0)
                     :2.0);
         if(!inside)return;
-        if(hasBuildingAbove(c,p,bx,bz,sy))return;
+        if(isBlockedBySolidBuildingAt(c,p,bx,bz,sy,lat,lon))return;
         int my=c.getMaxBuildHeight()-2;
         if(sy+1<=my){
             p.set(bx,sy+1,bz);
+            if(c.getBlockState(p).is(Blocks.RAIL))return;
             setOwned(c, p,PLATFORM_SURFACE,false);
             clearSafe(c,p,bx,bz,sy+1,1);}}
 
@@ -3768,19 +6744,75 @@ public boolean generateStructuresFromList(
             return Math.min(s.levels*FLOOR_HEIGHT,512);
         return estimateLevels(s)*FLOOR_HEIGHT;}
 
+    private static final net.buildtheearth.terraminusminus.dataset.builtin.Climate.Temperature CLIMATE_TEMP =
+        new net.buildtheearth.terraminusminus.dataset.builtin.Climate.Temperature();
+    private static final net.buildtheearth.terraminusminus.dataset.builtin.Climate.Precipitation CLIMATE_PRECIP =
+        new net.buildtheearth.terraminusminus.dataset.builtin.Climate.Precipitation();
+
+    private static double sampleClimateTemp(double lat, double lon) {
+        try {
+            if (!Double.isFinite(lat) || !Double.isFinite(lon) || lat < -90 || lat > 90 || lon < -180 || lon > 180) {
+                return 14.0;
+            }
+            return CLIMATE_TEMP.getAsync(lon, lat).join();
+        } catch (Exception ignored) {
+            return 14.0;
+        }
+    }
+
+    private static double sampleClimatePrecip(double lat, double lon) {
+        try {
+            if (!Double.isFinite(lat) || !Double.isFinite(lon) || lat < -90 || lat > 90 || lon < -180 || lon > 180) {
+                return 750.0;
+            }
+            return CLIMATE_PRECIP.getAsync(lon, lat).join();
+        } catch (Exception ignored) {
+            return 750.0;
+        }
+    }
+
+    /** True Shoelace polygon area in m^2 (immune to 45-degree diagonal bounding-box inflation). */
+    private static double polygonAreaSqMeters(OsmStructureIndex.OsmStructure s) {
+        if (s == null || s.nodes == null || s.nodes.length < 3) return 0.0;
+        double cl = (s.minLat + s.maxLat) * 0.5;
+        double cos = Math.max(0.1, Math.cos(Math.toRadians(cl)));
+        double sum = 0.0;
+        int n = s.nodes.length;
+        for (int i = 0; i < n; i++) {
+            OsmStructureIndex.OsmNode a = s.nodes[i];
+            OsmStructureIndex.OsmNode b = s.nodes[(i + 1) % n];
+            double ax = (a.lon - s.minLon) * 111320.0 * cos;
+            double ay = (a.lat - s.minLat) * 111320.0;
+            double bx = (b.lon - s.minLon) * 111320.0 * cos;
+            double by = (b.lat - s.minLat) * 111320.0;
+            sum += (ax * by - bx * ay);
+        }
+        double area = Math.abs(sum) * 0.5;
+        if (area < 1.0) {
+            area = (s.maxLat - s.minLat) * 111320.0
+                * (s.maxLon - s.minLon) * 111320.0 * cos;
+        }
+        return area;
+    }
+
     private int estimateLevels(
             OsmStructureIndex.OsmStructure s){
         if(s.levels>0)return s.levels;
         if(s.nodes==null||s.nodes.length<3
                 ||Double.isNaN(s.minLat)
                 ||Double.isNaN(s.maxLat))return 1;
-        double cl=(s.minLat+s.maxLat)/2.0;
-        double am=(s.maxLat-s.minLat)*111320.0
-            *(s.maxLon-s.minLon)*111320.0
-            *Math.cos(Math.toRadians(cl));
-        if(am<50)return 1;
-        if(am<150)return 2;
-        if(am<500)return 3;
+        String sub=s.subType!=null?s.subType.toLowerCase(java.util.Locale.ROOT):"yes";
+        if("shed".equals(sub)||"garage".equals(sub)||"garages".equals(sub)
+                ||"hut".equals(sub)||"cabin".equals(sub)||"roof".equals(sub)){
+            return 1;
+        }
+        double am=polygonAreaSqMeters(s);
+        if("industrial".equals(sub)||"warehouse".equals(sub)||"hangar".equals(sub)||"barn".equals(sub)){
+            return am<800?1:2;
+        }
+        if(am<38)return 1;
+        if(am<160)return 2;
+        if(am<520)return 3;
         if(am<2000)return 4;
         return 5;}
 
@@ -3794,14 +6826,15 @@ public boolean generateStructuresFromList(
 
     private RoofType resolveRoofType(String roofShape,
             int hash,int levels){
-        if(roofShape!=null)
-            return switch(roofShape.toLowerCase()){
-                case "gabled"->RoofType.GABLED;
-                case "hipped"->RoofType.HIPPED;
+        if(roofShape!=null&&!roofShape.isEmpty())
+            return switch(roofShape.toLowerCase(java.util.Locale.ROOT)){
+                case "gabled","gambrel"->RoofType.GABLED;
+                case "hipped","half-hipped"->RoofType.HIPPED;
                 case "pyramidal"->RoofType.PYRAMIDAL;
-                case "dome"->RoofType.DOME;
+                case "dome","round"->RoofType.DOME;
                 case "onion"->RoofType.ONION;
                 case "mansard"->RoofType.MANSARD;
+                case "skillion","lean_to","mono_pitched"->RoofType.SKILLION;
                 default->RoofType.FLAT;};
         if(levels>=4)return RoofType.FLAT;
         return(hash%3==0)?RoofType.GABLED
@@ -3814,9 +6847,17 @@ public boolean generateStructuresFromList(
     private BuildingStyle colourStyle(
             OsmStructureIndex.OsmStructure s,int h){
         BlockState w=colourToBlock(s.colour,false);
-        BlockState r=s.roofColour!=null
-            ?colourToBlock(s.roofColour,true)
-            :selRoof(s.roofMaterial,h);
+        BlockState r;
+        if(s.roofMaterial!=null&&"copper".equalsIgnoreCase(s.roofMaterial.trim())
+                &&(s.roofColour==null||s.roofColour.isEmpty()
+                    ||colourToBlock(s.roofColour,true)==LIGHT_GRAY_CONCRETE
+                    ||colourToBlock(s.roofColour,true)==GRAY_CONCRETE)){
+            r=Blocks.OXIDIZED_COPPER.defaultBlockState();
+        }else if(s.roofColour!=null&&!s.roofColour.isEmpty()){
+            r=colourToBlock(s.roofColour,true);
+        }else{
+            r=selRoof(s.roofMaterial,h);
+        }
         return new BuildingStyle(w,darken(w,h),
             pillar(w),FLOOR_STONE,ROOF_SMOOTH_STONE,r,
             GLASS_PANE,OAK_DOOR_L,OAK_DOOR_U,
@@ -3837,13 +6878,19 @@ public boolean generateStructuresFromList(
             s.roofMaterial!=null
             ?s.roofMaterial.toLowerCase():"",
             rt,hash);
+        // Type-2 footprint morphology classification when subType is untagged ("yes")
+        if("yes".equals(sub)&&s.nodes!=null&&s.nodes.length>=3){
+            double am=polygonAreaSqMeters(s);
+            if(am<28.0)return smlStyle(hash);
+            if(am>=900.0&&levels<=2)return indStyle(hash,rt);
+        }
         return switch(sub){
             case "apartments","residential",
                  "house","detached",
                  "semidetached_house","terrace"
                 ->resStyle(hash,rt,levels);
             case "commercial","office",
-                 "retail","shop"
+                 "retail","shop","civic","public"
                 ->comStyle(hash,rt,levels);
             case "industrial","warehouse",
                  "hangar","factory"
@@ -3869,7 +6916,7 @@ public boolean generateStructuresFromList(
                  "tram_station","subway_station",
                  "monorail_station"
                 ->staStyle(hash,rt,levels);
-            default->defStyle(hash,rt,levels);
+            default->defStyle(s,hash,rt,levels);
         };}
 
     private BuildingStyle matStyle(String m,String rm,
@@ -4009,24 +7056,73 @@ public boolean generateStructuresFromList(
             SEA_LANTERN,selStepBlock(w,h),
             (l>=2)?RoofType.FLAT:RoofType.HIPPED);}
 
-    private BuildingStyle defStyle(int h,RoofType rt,
-            int l){
-        BlockState w=switch(h%12){
-            case 0->BRICK;
-            case 1->STONE_BRICK;
-            case 2->WHITE_CONCRETE;
-            case 3->LIGHT_GRAY_CONCRETE;
-            case 4->WHITE_TERRACOTTA;
-            case 5->COBBLESTONE;
-            case 6->BROWN_TERRACOTTA;
-            case 7->LIGHT_GRAY_TERRACOTTA;
-            case 8->ORANGE_TERRACOTTA;
-            case 9->CYAN_TERRACOTTA;
-            case 10->OAK_PLANKS;
-            default->GRAY_CONCRETE;};
+    private BuildingStyle defStyle(
+            OsmStructureIndex.OsmStructure s,
+            int h,RoofType rt,int l){
+        double lat=(s!=null&&Double.isFinite(s.minLat))?(s.minLat+s.maxLat)*0.5:48.0;
+        double lon=(s!=null&&Double.isFinite(s.minLon))?(s.minLon+s.maxLon)*0.5:10.0;
+        double temp=sampleClimateTemp(lat,lon);
+        double precip=sampleClimatePrecip(lat,lon);
+        int geoClass=net.buildtheearth.terraplusplus.generator.UndergroundGeology.mappedClass(lat,lon);
+        boolean hasExplicitRoof=(s!=null&&s.roofShape!=null&&!s.roofShape.isEmpty());
+
+        BlockState w;
+        BlockState rf;
+        // Arid / desert vernacular (North Africa, Middle East, SW US, arid South Asia)
+        if(precip<380.0&&temp>16.5){
+            w=switch(h%5){
+                case 0->Blocks.SMOOTH_SANDSTONE.defaultBlockState();
+                case 1->WHITE_TERRACOTTA;
+                case 2->Blocks.MUD_BRICKS.defaultBlockState();
+                case 3->YELLOW_TERRACOTTA;
+                default->WHITE_CONCRETE;};
+            rf=ROOF_SMOOTH_STONE;
+            if(!hasExplicitRoof)rt=RoofType.FLAT;
+        }
+        // Cold / boreal / alpine vernacular (Scandinavia, Canada, Siberia, Alps)
+        else if(temp<5.5){
+            w=switch(h%5){
+                case 0->SPRUCE_PLANKS;
+                case 1->OAK_PLANKS;
+                case 2->STONE_BRICK;
+                case 3->RED_TERRACOTTA;
+                default->WHITE_TERRACOTTA;};
+            rf=(h%2==0)?ROOF_DARK_OAK:ROOF_COBBLE;
+            if(!hasExplicitRoof&&l<=3)rt=RoofType.GABLED;
+        }
+        // Tropical / monsoon vernacular (India, SE Asia, Equatorial Americas/Africa)
+        else if(temp>21.0){
+            w=switch(h%6){
+                case 0->WHITE_CONCRETE;
+                case 1->LIGHT_GRAY_CONCRETE;
+                case 2->WHITE_TERRACOTTA;
+                case 3->YELLOW_TERRACOTTA;
+                case 4->BRICK;
+                default->ORANGE_TERRACOTTA;};
+            rf=(h%3==0)?ROOF_BRICK:ROOF_SMOOTH_STONE;
+            if(!hasExplicitRoof)rt=(l<=2&&precip>1300.0&&h%2==0)?RoofType.HIPPED:RoofType.FLAT;
+        }
+        // Temperate masonry & regional geology vernacular (Europe, East Asia, N. America)
+        else{
+            BlockState localStone=switch(geoClass){
+                case 3->Blocks.SMOOTH_SANDSTONE.defaultBlockState();
+                case 6->QUARTZ;
+                case 4,9,13->Blocks.POLISHED_GRANITE.defaultBlockState();
+                default->STONE_BRICK;};
+            w=switch(h%8){
+                case 0,1->BRICK;
+                case 2->localStone;
+                case 3->WHITE_TERRACOTTA;
+                case 4->WHITE_CONCRETE;
+                case 5->LIGHT_GRAY_TERRACOTTA;
+                case 6->OAK_PLANKS;
+                default->LIGHT_GRAY_CONCRETE;};
+            rf=selRoof("",h);
+            if(!hasExplicitRoof&&l<=3)rt=(h%3==0)?RoofType.HIPPED:RoofType.GABLED;
+        }
         return new BuildingStyle(w,darken(w,h),
             pillar(w),(h%2==0)?FLOOR_OAK:FLOOR_STONE,
-            selRoof("",h),selRoof("",h),GLASS_PANE,
+            rf,rf,GLASS_PANE,
             OAK_DOOR_L,OAK_DOOR_U,COBBLESTONE,LANTERN,
             selStepBlock(w,h),rt);}
 
@@ -4054,12 +7150,13 @@ public boolean generateStructuresFromList(
 
     private BlockState selRoof(String m,int h){
         if(m!=null&&!m.isEmpty())
-            return switch(m.toLowerCase()){
-                case "tile","roof_tiles"->ROOF_BRICK;
-                case "metal","steel","tin"
+            return switch(m.toLowerCase(java.util.Locale.ROOT)){
+                case "copper"->Blocks.OXIDIZED_COPPER.defaultBlockState();
+                case "tile","roof_tiles","tiles","terracotta","clay_tiles"->ROOF_BRICK;
+                case "metal","steel","tin","zinc","lead","aluminium"
                     ->ROOF_STONE_BRICK;
-                case "wood","thatch"->ROOF_DARK_OAK;
-                case "slate"->ROOF_COBBLE;
+                case "wood","thatch","wood_shingles"->ROOF_DARK_OAK;
+                case "slate"->Blocks.DEEPSLATE_TILES.defaultBlockState();
                 default->ROOF_STONE_BRICK;};
         return switch(h%5){
             case 0->ROOF_BRICK;
@@ -4072,8 +7169,10 @@ public boolean generateStructuresFromList(
         if(w==BRICK)return STONE_BRICK;
         if(w==WHITE_CONCRETE)return LIGHT_GRAY_CONCRETE;
         if(w==LIGHT_GRAY_CONCRETE)return GRAY_CONCRETE;
+        if(w==BROWN_CONCRETE)return BROWN_TERRACOTTA;
         if(w==WHITE_TERRACOTTA)
             return LIGHT_GRAY_TERRACOTTA;
+        if(w.is(Blocks.SMOOTH_SANDSTONE))return SANDSTONE;
         if(w==OAK_PLANKS)return STRIPPED_OAK_LOG;
         if(w==QUARTZ)return SMOOTH_QUARTZ;
         return w;}
@@ -4081,6 +7180,8 @@ public boolean generateStructuresFromList(
     private BlockState pillar(BlockState w){
         if(w==BRICK||w==STONE_BRICK)
             return POLISHED_ANDESITE;
+        if(w.is(Blocks.SMOOTH_SANDSTONE)||w==SANDSTONE)
+            return SANDSTONE;
         if(w==OAK_PLANKS||w==SPRUCE_PLANKS)
             return OAK_LOG;
         if(w==QUARTZ||w==SMOOTH_QUARTZ)
@@ -4101,7 +7202,7 @@ public boolean generateStructuresFromList(
             return POLISHED_ANDESITE;
         if(wall==QUARTZ||wall==SMOOTH_QUARTZ)
             return SMOOTH_QUARTZ;
-        if(wall==SANDSTONE||wall==RED_SANDSTONE)
+        if(wall.is(Blocks.SMOOTH_SANDSTONE)||wall==SANDSTONE||wall==RED_SANDSTONE)
             return SANDSTONE;
         return SMOOTH_STONE;}
 
@@ -4128,6 +7229,32 @@ public boolean generateStructuresFromList(
             case 3->FLOWER_ALLIUM;
             default->FLOWER_AZURE;};}
 
+    private boolean canPlantTreeOnColumn(ChunkAccess c,
+            BlockPos.MutableBlockPos p,
+            int bx,int sy,int bz){
+        p.set(bx,sy,bz);
+        BlockState ground=c.getBlockState(p);
+        if(ground.isAir()||isWaterBlock(ground))return false;
+        boolean naturalSoil=ground.is(Blocks.GRASS_BLOCK)
+            ||ground.is(Blocks.DIRT)
+            ||ground.is(Blocks.COARSE_DIRT)
+            ||ground.is(Blocks.PODZOL)
+            ||ground.is(Blocks.ROOTED_DIRT)
+            ||ground.is(Blocks.MYCELIUM)
+            ||ground.is(Blocks.MOSS_BLOCK)
+            ||ground.is(Blocks.MUD)
+            ||ground.is(Blocks.FARMLAND);
+        if(!naturalSoil)return false;
+        p.set(bx,sy+1,bz);
+        BlockState above=c.getBlockState(p);
+        return above.isAir()
+            ||isNaturalCanopyOrPlantBlock(above)
+            ||above.is(Blocks.DANDELION)
+            ||above.is(Blocks.POPPY)
+            ||above.is(Blocks.CORNFLOWER)
+            ||above.is(Blocks.ALLIUM)
+            ||above.is(Blocks.AZURE_BLUET);}
+
     private void placeTree(ChunkAccess c,
             BlockPos.MutableBlockPos p,
             int bx,int bz,int sy,int h,
@@ -4135,6 +7262,7 @@ public boolean generateStructuresFromList(
             List<OsmStructureIndex.OsmStructure> roads,
             List<OsmStructureIndex.OsmStructure>
             bridges){
+        if(!canPlantTreeOnColumn(c,p,bx,sy,bz))return;
         if(shouldBlockTreeAt(lat,lon,roads,bridges))
             return;
         int th=4+(h%3);
@@ -4165,4 +7293,63 @@ public boolean generateStructuresFromList(
                     p.set(tx,cy,tz);
                     if(c.getBlockState(p).isAir())
                         setOwned(c, p,lf,false);}}}
-} 
+
+    private void placeSpeciesTree(ChunkAccess c,
+            BlockPos.MutableBlockPos p,
+            int bx,int bz,int sy,int h,
+            double lat,double lon,
+            List<OsmStructureIndex.OsmStructure> roads,
+            List<OsmStructureIndex.OsmStructure> bridges,
+            String leafType){
+        if(!canPlantTreeOnColumn(c,p,bx,sy,bz))return;
+        if(shouldBlockTreeAt(lat,lon,roads,bridges))return;
+        int my=c.getMaxBuildHeight()-1;
+        boolean conifer="needleleaved".equalsIgnoreCase(leafType)
+            ||(!"broadleaved".equalsIgnoreCase(leafType)&&h%3==2);
+        BlockState log=conifer?Blocks.SPRUCE_LOG.defaultBlockState()
+            :((h%4==1)?Blocks.BIRCH_LOG.defaultBlockState():OAK_LOG);
+        BlockState lf=conifer?SPRUCE_LEAVES:((h%4==1)?BIRCH_LEAVES:OAK_LEAVES);
+        int th=conifer?(5+(h%3)):(4+(h%3));
+        for(int y=1;y<=th&&sy+y<=my;y++){
+            p.set(bx,sy+y,bz);
+            setOwned(c,p,log,false);}
+        int cb=conifer?(sy+2):(sy+th-1);
+        int ct=sy+th+2;
+        for(int cy=cb;cy<=ct&&cy<=my;cy++){
+            int r=conifer?((ct-cy>=2)?2:1):((cy==ct)?1:2);
+            for(int dx=-r;dx<=r;dx++)
+                for(int dz=-r;dz<=r;dz++){
+                    if(dx==0&&dz==0&&cy<=sy+th)continue;
+                    if(Math.abs(dx)==r&&Math.abs(dz)==r&&(conifer||(h+cy)%3==0))continue;
+                    int tx=bx+dx,tz=bz+dz;
+                    int lx=tx-c.getPos().getMinBlockX();
+                    int lz=tz-c.getPos().getMinBlockZ();
+                    if(lx<0||lx>=16||lz<0||lz>=16)continue;
+                    p.set(tx,cy,tz);
+                    if(c.getBlockState(p).isAir())setOwned(c,p,lf,false);}}}
+
+    private void placeOrchardTree(ChunkAccess c,
+            BlockPos.MutableBlockPos p,
+            int bx,int bz,int sy,int h,
+            double lat,double lon,
+            List<OsmStructureIndex.OsmStructure> roads,
+            List<OsmStructureIndex.OsmStructure> bridges){
+        if(!canPlantTreeOnColumn(c,p,bx,sy,bz))return;
+        if(shouldBlockTreeAt(lat,lon,roads,bridges))return;
+        int my=c.getMaxBuildHeight()-1;
+        BlockState lf=(h%3==0)?Blocks.FLOWERING_AZALEA_LEAVES.defaultBlockState():OAK_LEAVES;
+        for(int y=1;y<=3&&sy+y<=my;y++){
+            p.set(bx,sy+y,bz);
+            setOwned(c,p,OAK_LOG,false);}
+        for(int cy=sy+3;cy<=sy+4&&cy<=my;cy++){
+            int r=(cy==sy+4)?1:1;
+            for(int dx=-r;dx<=r;dx++)
+                for(int dz=-r;dz<=r;dz++){
+                    if(dx==0&&dz==0&&cy==sy+3)continue;
+                    int tx=bx+dx,tz=bz+dz;
+                    int lx=tx-c.getPos().getMinBlockX();
+                    int lz=tz-c.getPos().getMinBlockZ();
+                    if(lx<0||lx>=16||lz<0||lz>=16)continue;
+                    p.set(tx,cy,tz);
+                    if(c.getBlockState(p).isAir())setOwned(c,p,lf,false);}}}
+}

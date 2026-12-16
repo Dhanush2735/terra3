@@ -65,6 +65,8 @@ public class AsyncStructureManager {
     // so "completed" and "completed degraded" are never confused.
     private final AtomicInteger tilesWithoutMsft = new AtomicInteger(0);
     private final AtomicInteger tilesWithoutVida = new AtomicInteger(0);
+    /** Bounded tries for the OHM tier before falling back to OSM. */
+    private static final int OHM_GIVE_UP_ATTEMPTS = 3;
     /** Bounded tries for the VIDA tier before a tile completes OSM-only. */
     private static final int VIDA_GIVE_UP_ATTEMPTS = 12;
     /** Bounded tries for the Microsoft tier before a tile completes
@@ -81,6 +83,7 @@ public class AsyncStructureManager {
         final double       tileLon;
         final List<long[]> waitingChunks;
         int     attempts;
+        int     ohmAttempts;
         int     vidaAttempts;
         int     overtureAttempts;
         long    nextRetryMs;
@@ -270,6 +273,18 @@ public class AsyncStructureManager {
             } catch (Exception e) {
                 LOGGER.debug("OHM retry failed: {}", e.getMessage());
             }
+            if (!task.ohmDone) {
+                int maxOhmTries = TerraTimeManager.getCurrentYear() >= 2020
+                        ? 2 : OHM_GIVE_UP_ATTEMPTS;
+                if (++task.ohmAttempts >= maxOhmTries) {
+                    task.ohmDone = true;
+                    LOGGER.warn("[TerraStruct] AsyncStruct tile [{},{}]: "
+                            + "OHM not ready after {} tries — proceeding with OSM",
+                            String.format("%.4f", task.tileLat),
+                            String.format("%.4f", task.tileLon),
+                            task.ohmAttempts);
+                }
+            }
         } else if (!config.ohmEnabled || ohmIndex == null || !ohmIndex.isEnabled()) {
             task.ohmDone = true;
         }
@@ -411,7 +426,10 @@ public class AsyncStructureManager {
             // with OSM+VIDA and Microsoft merely misses this tile.
             // New chunks still query the Microsoft cache directly at
             // generation time, so a late download is not wasted.
-            if (++task.overtureAttempts >= MSFT_GIVE_UP_ATTEMPTS) {
+            int maxMsftTries = (task.osmResult != null
+                    && task.osmResult.structures.length >= 25)
+                    ? 2 : MSFT_GIVE_UP_ATTEMPTS;
+            if (++task.overtureAttempts >= maxMsftTries) {
                 task.overtureDone = true;
                 tilesWithoutMsft.incrementAndGet();
                 LOGGER.warn("[TerraStruct] AsyncStruct tile [{},{}]:"
@@ -550,10 +568,18 @@ public class AsyncStructureManager {
                                 TerraTimeManager.getCurrentYear(), false))
                             continue;
                     }
-                    if (overlapsAnyStructure(ob, combined))
+                    if (overlapsAnyStructure(ob, combined)) {
+                        if (ob.hasRichMetadata()) {
+                            borrowAttributesOntoUntagged(ob, combined, osmStageCount);
+                        }
                         continue;
-                    if (SourceCooperativeIndex.overlapsVida(ob, vidaAccepted))
+                    }
+                    if (SourceCooperativeIndex.overlapsVida(ob, vidaAccepted)) {
+                        if (ob.hasRichMetadata()) {
+                            borrowAttributesOntoUntagged(ob, combined, combined.size());
+                        }
                         continue;
+                    }
                     // Same road guard as the VIDA tier above; see the comment
                     // there for why this path in particular needs it.
                     if (FootprintAlignment.sitsOnRoad(
@@ -562,6 +588,8 @@ public class AsyncStructureManager {
                     combined.add(ob.toOsmStructure());
                 }
             }
+
+            propagateNeighborhoodStyle(combined);
 
             int msftStageCount = combined.size()
                     - osmStageCount - vidaAccepted.size();
@@ -609,15 +637,15 @@ public class AsyncStructureManager {
     }
 
     /**
-     * Decide whether tier-3 VIDA can add useful coverage. A 4x4 grid over the
-     * 0.01-degree async tile is marked by expanded OHM/OSM building bounds.
-     * If at least 14 cells are covered, use the authoritative mapped geometry
-     * already available and avoid an expensive VIDA cold fetch.
+     * Decide whether tier-3 VIDA can add useful coverage. Uses an 8x8 (~138m)
+     * pocket grid marked ONLY by actual mapped buildings (within ~24m), never
+     * by open-land polygons or a 25-building cap, so partially mapped towns,
+     * villages, and suburban pockets still receive full VIDA gap-fill.
      */
     private boolean needsVidaGapFill(RetryTask task) {
-        final int grid = 4;
+        final int grid = 8;
         final double cell = 0.01 / grid;
-        final double margin = 0.00045; // ~50 m building service radius
+        final double margin = 0.00022; // ~24 m building block radius
         boolean[][] covered = new boolean[grid][grid];
         int count = 0;
         List<OsmStructureIndex.OsmStructure> candidates = new ArrayList<>();
@@ -630,9 +658,9 @@ public class AsyncStructureManager {
             for (OsmStructureIndex.OsmStructure s : task.osmResult.structures)
                 candidates.add(s);
         for (OsmStructureIndex.OsmStructure s : candidates) {
-            if (s.type != OsmStructureIndex.StructureType.BUILDING
-                    && s.type != OsmStructureIndex.StructureType.BUILDING_PART)
-                continue;
+            boolean isBld = s.type == OsmStructureIndex.StructureType.BUILDING
+                    || s.type == OsmStructureIndex.StructureType.BUILDING_PART;
+            if (!isBld) continue;
             int minX = Math.max(0, Math.min(grid - 1,
                     (int) Math.floor((s.minLat - margin - task.tileLat) / cell)));
             int maxX = Math.max(0, Math.min(grid - 1,
@@ -644,7 +672,134 @@ public class AsyncStructureManager {
             for (int x = minX; x <= maxX; x++) for (int z = minZ; z <= maxZ; z++)
                 if (!covered[x][z]) { covered[x][z] = true; count++; }
         }
-        return count < 14;
+        return count < 58; // Only skip VIDA when >90% of 138m pockets already have buildings
+    }
+
+    /**
+     * When a secondary ML/Overture building overlaps an existing Type-2
+     * (untagged) OSM or VIDA footprint, keep the primary footprint's geometry
+     * and ID, but donate missing height/floors/roof/material/subtype.
+     */
+    private static void borrowAttributesOntoUntagged(
+            MicrosoftIndex.MicrosoftBuilding donor,
+            List<OsmStructureIndex.OsmStructure> combined,
+            int limit) {
+        int end = Math.min(limit, combined.size());
+        for (int i = 0; i < end; i++) {
+            OsmStructureIndex.OsmStructure s = combined.get(i);
+            if (s.type != OsmStructureIndex.StructureType.BUILDING || !s.isArea) continue;
+            if (donor.centerLat < s.minLat - 0.0001 || donor.centerLat > s.maxLat + 0.0001
+                    || donor.centerLon < s.minLon - 0.0001 || donor.centerLon > s.maxLon + 0.0001) {
+                continue;
+            }
+            double sLat = (s.minLat + s.maxLat) * 0.5;
+            double sLon = (s.minLon + s.maxLon) * 0.5;
+            OsmStructureIndex.OsmStructure donorStruct = donor.toOsmStructure();
+            if (!s.containsPoint(donor.centerLat, donor.centerLon)
+                    && !donorStruct.containsPoint(sLat, sLon)) {
+                continue;
+            }
+            int newLevels = s.levels > 0 ? s.levels : Math.max(0, donor.numFloors);
+            double newHeight = s.height > 0 ? s.height : Math.max(0, donor.height);
+            String newMat = (s.material != null && !s.material.isEmpty())
+                ? s.material : donor.wallMaterial;
+            String newRoof = (s.roofShape != null && !s.roofShape.isEmpty())
+                ? s.roofShape : donor.roofShape;
+            String newRoofMat = (s.roofMaterial != null && !s.roofMaterial.isEmpty())
+                ? s.roofMaterial : donor.roofMaterial;
+            String donorSub = donorStruct.subType;
+            String newSub = (s.subType == null || "yes".equals(s.subType))
+                    && donorSub != null && !"yes".equals(donorSub)
+                ? donorSub : s.subType;
+            if (newLevels == s.levels && newHeight == s.height
+                    && java.util.Objects.equals(newMat, s.material)
+                    && java.util.Objects.equals(newRoof, s.roofShape)
+                    && java.util.Objects.equals(newSub, s.subType)) {
+                return;
+            }
+            combined.set(i, cloneStructureWithStyle(
+                s, newSub, newMat, s.colour, newLevels, newHeight, newRoof, newRoofMat, s.roofColour));
+            return;
+        }
+    }
+
+    /**
+     * Street-neighbor style propagation for Type-2 footprints (untagged OSM,
+     * VIDA, Microsoft): when a nearby (<120m) Type-1 building of comparable
+     * residential/commercial footprint scale carries explicit material, colour,
+     * roofShape, or levels, untagged neighbors on the same street adopt its
+     * vernacular style instead of random global hashes.
+     */
+    private static void propagateNeighborhoodStyle(List<OsmStructureIndex.OsmStructure> structures) {
+        List<OsmStructureIndex.OsmStructure> donors = new ArrayList<>();
+        for (OsmStructureIndex.OsmStructure s : structures) {
+            if (s.type != OsmStructureIndex.StructureType.BUILDING || !s.isArea || s.nodes.length < 3) continue;
+            boolean hasStyle = (s.material != null && !s.material.isEmpty())
+                || (s.colour != null && !s.colour.isEmpty())
+                || (s.roofShape != null && !s.roofShape.isEmpty())
+                || s.levels > 0;
+            if (hasStyle && s.levels <= 6 && s.height <= 24.0) {
+                donors.add(s);
+            }
+        }
+        if (donors.isEmpty()) return;
+        for (int i = 0; i < structures.size(); i++) {
+            OsmStructureIndex.OsmStructure t = structures.get(i);
+            if (t.type != OsmStructureIndex.StructureType.BUILDING || !t.isArea || t.nodes.length < 3) continue;
+            boolean untagged = (t.subType == null || "yes".equals(t.subType))
+                && t.levels == 0 && t.height <= 0
+                && (t.material == null || t.material.isEmpty())
+                && (t.colour == null || t.colour.isEmpty())
+                && (t.roofShape == null || t.roofShape.isEmpty());
+            if (!untagged) continue;
+            double tLat = (t.minLat + t.maxLat) * 0.5;
+            double tLon = (t.minLon + t.maxLon) * 0.5;
+            double tBoxArea = Math.max(1e-12, (t.maxLat - t.minLat) * (t.maxLon - t.minLon));
+            OsmStructureIndex.OsmStructure nearest = null;
+            double bestDist2 = (0.0011 * 0.0011); // ~120 m radius
+            for (OsmStructureIndex.OsmStructure d : donors) {
+                double dLat = ((d.minLat + d.maxLat) * 0.5) - tLat;
+                double dLon = ((d.minLon + d.maxLon) * 0.5) - tLon;
+                double dist2 = dLat * dLat + dLon * dLon;
+                if (dist2 <= 1e-14 || dist2 >= bestDist2) continue;
+                double dBoxArea = Math.max(1e-12, (d.maxLat - d.minLat) * (d.maxLon - d.minLon));
+                double ratio = tBoxArea / dBoxArea;
+                if (ratio < 0.35 || ratio > 2.8) continue;
+                bestDist2 = dist2;
+                nearest = d;
+            }
+            if (nearest == null) continue;
+            int adoptedLevels = (nearest.levels >= 1 && nearest.levels <= 4) ? nearest.levels : 0;
+            structures.set(i, cloneStructureWithStyle(
+                t, t.subType, nearest.material, nearest.colour,
+                adoptedLevels, 0, nearest.roofShape, nearest.roofMaterial, nearest.roofColour));
+        }
+    }
+
+    private static OsmStructureIndex.OsmStructure cloneStructureWithStyle(
+            OsmStructureIndex.OsmStructure s, String subType, String mat, String col,
+            int levels, double height, String roofShape, String roofMat, String roofCol) {
+        OsmStructureIndex.OsmStructure copy = new OsmStructureIndex.OsmStructure(
+            s.type, subType, s.name, s.nodes, s.isArea, s.osmId,
+            mat, levels, height, roofShape, roofMat, s.surface, s.lanes,
+            s.isOneWay, s.minHeight, s.roofHeight, s.roofDirection, col, roofCol,
+            s.isPart, s.parentOsmId, s.layer, s.tunnel, s.isRailBridge,
+            s.bridgeStructure, s.startYear, s.endYear);
+        copy.innerRings = s.innerRings;
+        copy.osmElementType = s.osmElementType;
+        copy.rawTags = s.rawTags;
+        copy.entranceNodes = s.entranceNodes;
+        copy.explicitWidth = s.explicitWidth;
+        copy.underground = s.underground;
+        copy.buildingPassage = s.buildingPassage;
+        copy.hasValidLayerContext = s.hasValidLayerContext;
+        copy.indoorUpperLevel = s.indoorUpperLevel;
+        copy.tunnelShape = s.tunnelShape;
+        copy.levelTag = s.levelTag;
+        copy.inclineTag = s.inclineTag;
+        copy.escalator = s.escalator;
+        copy.handrailMode = s.handrailMode;
+        return copy;
     }
 
     /**
@@ -668,9 +823,10 @@ public class AsyncStructureManager {
             minLon = Math.min(minLon, geo[0]); maxLon = Math.max(maxLon, geo[0]);
             minLat = Math.min(minLat, geo[1]); maxLat = Math.max(maxLat, geo[1]);
         }
-        // Include wide roads/bridges that can place just beyond the nominal
-        // geometry bounds while keeping the filter strongly chunk-local.
-        final double margin = 0.00025; // roughly 28 metres latitude-wise
+        // Match OsmStructureIndex.OVERLAP_MARGIN (0.001 deg ~ 69m E-W, 111m N-S)
+        // so extended underground U-turn escalators (up to 44m) and their
+        // connected corridors are never guillotined at 16x16 chunk boundaries.
+        final double margin = 0.001;
         List<OsmStructureIndex.OsmStructure> local = new ArrayList<>();
         for (OsmStructureIndex.OsmStructure structure : all) {
             if (structure == null) continue;

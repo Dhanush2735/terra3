@@ -20,6 +20,7 @@ import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import net.buildtheearth.terraplusplus.config.TerraWorldConfig;
+import net.buildtheearth.terraplusplus.generator.osm.OsmLayerRules;
 import net.buildtheearth.terraplusplus.generator.osm.OsmStructureIndex;
 import net.buildtheearth.terraplusplus.generator.util.OverpassRateLimiter;
 import org.apache.logging.log4j.LogManager;
@@ -455,7 +456,8 @@ public class OhmStructureIndex {
                  APRON          -> config.landuse;
             case BIOME_AREA -> false;
             case STREET_LAMP,
-                 PYLON          -> config.streetLights;
+                 PYLON,
+                 NODE_FEATURE   -> config.streetLights;
         };
     }
 
@@ -712,9 +714,48 @@ public class OhmStructureIndex {
         OsmStructureIndex.StructureType type = null;
         String subType = null;
         boolean isArea = false;
+        boolean isPart = false;
+        boolean isRailBridge = false;
+
+        int layer = OsmLayerRules.parseLayer(
+            getTag(tags, "layer"));
+        String tunnelTag = getTag(tags, "tunnel");
+        String tunnelStructureTag =
+            getTag(tags, "tunnel:structure");
+        String coveredTag = getTag(tags, "covered");
+        String locationTag = getTag(tags, "location");
+        String indoorTag = getTag(tags, "indoor");
+        String levelTag = getTag(tags, "level");
+        String inclineTag = getTag(tags, "incline");
+        String cuttingTag = getTag(tags, "cutting");
+        String embankmentTag = getTag(tags, "embankment");
+        boolean surfacePassage =
+            OsmLayerRules.isSurfacePassage(
+                tunnelTag, coveredTag, locationTag);
+        boolean tunnel = false;
+
+        String br = getTag(tags, "bridge");
+        String brStructTag = getTag(tags, "bridge:structure");
+        boolean hasBridgeTag = br != null
+            && !br.isBlank()
+            && !"no".equalsIgnoreCase(br.trim());
+        OsmStructureIndex.BridgeStructure bridgeStructure = null;
+        if (hasBridgeTag) {
+            bridgeStructure = OsmStructureIndex
+                .BridgeStructure.fromBridgeTag(br);
+            if (bridgeStructure == null && brStructTag != null) {
+                bridgeStructure = OsmStructureIndex
+                    .BridgeStructure.fromStructureTag(brStructTag);
+            }
+            if (bridgeStructure == null) {
+                bridgeStructure = OsmStructureIndex
+                    .BridgeStructure.BEAM;
+            }
+        }
 
         String building = getTag(tags, "building");
-        if (building != null) {
+        if (building != null
+                && !"no".equalsIgnoreCase(building.trim())) {
             type = OsmStructureIndex
                 .StructureType.BUILDING;
             subType = building;
@@ -729,35 +770,85 @@ public class OhmStructureIndex {
                     .StructureType.BUILDING_PART;
                 subType = bp;
                 isArea = true;
+                isPart = true;
             }
         }
 
         if (type == null) {
             String hw = getTag(tags, "highway");
             if (hw != null) {
-                type = OsmStructureIndex
-                    .StructureType.ROAD;
-                subType = hw;
+                String hwLow = hw.trim().toLowerCase();
+                if ("proposed".equals(hwLow)
+                        || "planned".equals(hwLow)
+                        || "construction".equals(hwLow)
+                        || "razed".equals(hwLow)
+                        || "dismantled".equals(hwLow)
+                        || "no".equals(hwLow)
+                        || "elevator".equals(hwLow)) {
+                    // skip non-existent / elevator way
+                } else if ("footway".equals(hwLow)
+                        || "path".equals(hwLow)
+                        || "pedestrian".equals(hwLow)
+                        || "steps".equals(hwLow)
+                        || "corridor".equals(hwLow)
+                        || "bridleway".equals(hwLow)) {
+                    type = OsmStructureIndex
+                        .StructureType.FOOTWAY;
+                    subType = hwLow;
+                    if ("corridor".equals(hwLow) && !tunnel) {
+                        surfacePassage = true;
+                    }
+                } else if ("cycleway".equals(hwLow)) {
+                    type = OsmStructureIndex
+                        .StructureType.CYCLEWAY;
+                    subType = hwLow;
+                } else {
+                    type = OsmStructureIndex
+                        .StructureType.ROAD;
+                    subType = hwLow;
+                }
+                if (type != null && hasBridgeTag) {
+                    type = OsmStructureIndex
+                        .StructureType.BRIDGE;
+                    tunnel = false;
+                    surfacePassage = false;
+                }
             }
         }
 
         if (type == null) {
             String rw = getTag(tags, "railway");
-            if (rw != null) {
+            String rwLow = rw != null
+                ? rw.trim().toLowerCase() : null;
+            if (rwLow != null
+                    && !"proposed".equals(rwLow)
+                    && !"planned".equals(rwLow)
+                    && !"construction".equals(rwLow)
+                    && !"razed".equals(rwLow)
+                    && !"dismantled".equals(rwLow)
+                    && !"abandoned".equals(rwLow)
+                    && !"no".equals(rwLow)) {
                 type = OsmStructureIndex
                     .StructureType.RAILWAY;
-                subType = rw;
+                subType = rwLow;
+                boolean isSubway = "subway".equals(rwLow)
+                    || "yes".equals(getTag(tags, "subway"));
+                if (hasBridgeTag) {
+                    type = OsmStructureIndex
+                        .StructureType.BRIDGE;
+                    isRailBridge = true;
+                    tunnel = false;
+                    surfacePassage = false;
+                }
             }
         }
 
-        if (type == null) {
-            String br = getTag(tags, "bridge");
-            if (br != null
-                    && !br.equals("no")) {
-                type = OsmStructureIndex
-                    .StructureType.BRIDGE;
-                subType = br;
-            }
+        if (type == null && hasBridgeTag) {
+            type = OsmStructureIndex
+                .StructureType.BRIDGE;
+            subType = br;
+            tunnel = false;
+            surfacePassage = false;
         }
 
         if (type == null) {
@@ -1014,18 +1105,95 @@ public class OhmStructureIndex {
                 hs.replaceAll("[^0-9.]", ""));
         } catch (NumberFormatException ignored) {}
 
+        // Underground handling removed for buildings, roads, rail, and waterways.
+        boolean effectiveTunnel = false;
+
+        double approxLenM = 0.0;
+        for (int ni = 0; ni < nodeList.size() - 1; ni++) {
+            OsmStructureIndex.OsmNode a = nodeList.get(ni);
+            OsmStructureIndex.OsmNode b = nodeList.get(ni + 1);
+            double dLat = (b.lat - a.lat) * 111320.0;
+            double dLon = (b.lon - a.lon) * 111320.0
+                * Math.cos(Math.toRadians(
+                    (a.lat + b.lat) * 0.5));
+            approxLenM += Math.sqrt(
+                dLat * dLat + dLon * dLon);
+        }
+
+        int rawExplicitLevels = 0;
+        if (ls != null) try {
+            rawExplicitLevels = Integer.parseInt(ls.trim());
+        } catch (NumberFormatException ignored) {}
+
         // Dates are on the OhmStructure wrapper,
         // not on the base OsmStructure — pass
         // UNKNOWN_YEAR so base has neutral defaults
-        return new OsmStructureIndex.OsmStructure(
-            type, subType, name,
-            nodeList.toArray(
-                new OsmStructureIndex.OsmNode[0]),
-            isArea, osmId, material, levels, height,
-            getTag(tags, "roof:shape"),
-            getTag(tags, "roof:material"),
-            getTag(tags, "surface"),
-            2, false);
+        OsmStructureIndex.OsmStructure parsed =
+            new OsmStructureIndex.OsmStructure(
+                type, subType, name,
+                nodeList.toArray(
+                    new OsmStructureIndex.OsmNode[0]),
+                isArea, osmId, material, levels, height,
+                getTag(tags, "roof:shape"),
+                getTag(tags, "roof:material"),
+                getTag(tags, "surface"),
+                2, false, 0, 0, 0,
+                getTag(tags, "building:colour") != null
+                    ? getTag(tags, "building:colour")
+                    : getTag(tags, "colour"),
+                getTag(tags, "roof:colour"),
+                isPart, 0, layer, effectiveTunnel,
+                isRailBridge, bridgeStructure);
+        parsed.levelTag = levelTag;
+        parsed.inclineTag = inclineTag;
+        parsed.escalator = OsmLayerRules.isEscalator(
+            getTag(tags, "conveying"), getTag(tags, "escalator"));
+        parsed.handrailMode = OsmLayerRules.parseHandrailMode(
+            getTag(tags, "handrail"),
+            getTag(tags, "handrail:left"),
+            getTag(tags, "handrail:right"),
+            getTag(tags, "handrail:center"));
+        parsed.indoorUpperLevel =
+            type != OsmStructureIndex.StructureType.BRIDGE
+            && type != OsmStructureIndex.StructureType.BUILDING
+            && type != OsmStructureIndex.StructureType.BUILDING_PART
+            && OsmLayerRules.isUpperIndoorLevel(
+                subType, indoorTag, levelTag);
+        if (type == OsmStructureIndex.StructureType.BUILDING
+                || type == OsmStructureIndex.StructureType.BUILDING_PART) {
+            parsed.underground = false;
+        } else if (type == OsmStructureIndex.StructureType.ROAD
+                || type == OsmStructureIndex.StructureType.FOOTWAY
+                || type == OsmStructureIndex.StructureType.CYCLEWAY
+                || type == OsmStructureIndex.StructureType.RAILWAY
+                || type == OsmStructureIndex.StructureType.RUNWAY) {
+            parsed.underground = false;
+            parsed.buildingPassage = surfacePassage;
+        } else if (type == OsmStructureIndex.StructureType.PLATFORM) {
+            parsed.underground = false;
+        } else if (type != OsmStructureIndex.StructureType.BRIDGE) {
+            parsed.underground = OsmLayerRules
+                .isUndergroundNonBuildingFeature(
+                    tunnelTag, coveredTag, locationTag,
+                    indoorTag, levelTag, layer);
+            parsed.buildingPassage = !parsed.underground
+                && surfacePassage;
+        }
+        parsed.tunnelShape = OsmLayerRules
+            .resolveTunnelShape(
+                type, subType, effectiveTunnel,
+                parsed.buildingPassage,
+                tunnelTag, tunnelStructureTag,
+                coveredTag, locationTag,
+                indoorTag, levelTag, layer, approxLenM);
+        parsed.hasValidLayerContext =
+            OsmLayerRules.hasValidWayLayerContext(
+                type == OsmStructureIndex.StructureType.BRIDGE
+                    || hasBridgeTag,
+                parsed.underground,
+                parsed.buildingPassage,
+                subType, locationTag, indoorTag);
+        return parsed;
     }
 
     private String getTag(JsonObject tags,

@@ -1033,10 +1033,28 @@ public final class OvertureOsmIndex {
                         && !layer.isEmpty()
                         && !"building_part".equals(layer))
                     return null;
-                if ("building_part".equals(layer)) return null;
-                type = OsmStructureIndex
-                    .StructureType.BUILDING;
-                subType = cls.isEmpty() ? "yes" : cls;
+                boolean part = "building_part".equals(layer);
+                type = part
+                    ? OsmStructureIndex.StructureType.BUILDING_PART
+                    : OsmStructureIndex.StructureType.BUILDING;
+                if (!cls.isEmpty()) {
+                    subType = cls;
+                } else if (!sub.isEmpty()) {
+                    subType = switch (sub.toLowerCase()) {
+                        case "residential" -> "residential";
+                        case "commercial" -> "commercial";
+                        case "industrial" -> "industrial";
+                        case "civic", "government" -> "public";
+                        case "medical" -> "hospital";
+                        case "education" -> "school";
+                        case "religious" -> "church";
+                        case "agricultural" -> "farm";
+                        case "transportation" -> "transportation";
+                        default -> "yes";
+                    };
+                } else {
+                    subType = "yes";
+                }
                 isArea = true;
             }
             case TRANSPORTATION -> {
@@ -1082,8 +1100,18 @@ public final class OvertureOsmIndex {
         int levels = (int) num(tags.get("num_floors"));
         if (levels == 0)
             levels = (int) num(tags.get("levels"));
+        double minHeight = num(tags.get("min_height"));
+        double roofHeight = num(tags.get("roof_height"));
+        double roofDirection = num(tags.get("roof_direction"));
+        String facadeMat = firstNonEmpty(tags, "facade_material", "building:material", "material");
+        String facadeCol = firstNonEmpty(tags, "facade_color", "building:colour", "colour");
+        String roofShape = firstNonEmpty(tags, "roof_shape", "roof:shape");
+        String roofMat = firstNonEmpty(tags, "roof_material", "roof:material");
+        String roofCol = firstNonEmpty(tags, "roof_color", "roof:colour");
+        String surface = firstNonEmpty(tags, "surface");
+        boolean isPart = type == OsmStructureIndex.StructureType.BUILDING_PART;
 
-        return new OsmStructureIndex.OsmStructure(
+        OsmStructureIndex.OsmStructure s = new OsmStructureIndex.OsmStructure(
             type, subType, name.isEmpty() ? null : name,
             nodes.toArray(
                 new OsmStructureIndex.OsmNode[0]),
@@ -1094,12 +1122,35 @@ public final class OvertureOsmIndex {
                 ? (long) (nodes.get(0).lat * 1e6)
                     * 31 + (long) (nodes.get(0).lon * 1e6)
                 : id),
-            null, levels, height, null, null,
-            str(tags.get("surface")), 2, false,
-            0, 0, 0, null, null, false, 0,
+            facadeMat, levels, height, roofShape, roofMat,
+            surface, 2, false,
+            minHeight, roofHeight, roofDirection, facadeCol, roofCol,
+            isPart, 0,
             0, false, false, null,
             HistoricalDateParser.UNKNOWN_YEAR,
             HistoricalDateParser.UNKNOWN_YEAR);
+        s.osmElementType = "overture";
+        if (!tags.isEmpty()) {
+            Map<String, String> raw = new java.util.LinkedHashMap<>();
+            for (Map.Entry<String, Object> e : tags.entrySet()) {
+                if (e.getKey() != null && e.getValue() != null) {
+                    raw.put(e.getKey(), String.valueOf(e.getValue()));
+                }
+            }
+            s.rawTags = java.util.Collections.unmodifiableMap(raw);
+        }
+        return s;
+    }
+
+    private static String firstNonEmpty(Map<String, Object> tags, String... keys) {
+        for (String k : keys) {
+            Object v = tags.get(k);
+            if (v != null) {
+                String s = String.valueOf(v).trim();
+                if (!s.isEmpty() && !"null".equalsIgnoreCase(s)) return s;
+            }
+        }
+        return null;
     }
 
     private static String str(Object o) {

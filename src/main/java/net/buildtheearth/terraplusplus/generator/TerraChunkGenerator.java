@@ -676,6 +676,8 @@ public class TerraChunkGenerator extends ChunkGenerator {
         if(structs==null||structs.isEmpty())
             return false;
         for(var s:structs){
+            if(s.tunnel||s.underground)
+                continue;
             if(s.nodes==null||s.nodes.length<2)
                 continue;
             if(lat<s.minLat-0.0002
@@ -1939,7 +1941,8 @@ public class TerraChunkGenerator extends ChunkGenerator {
             int waterBottomY, int mb) {
         try {
             int targetY = col.surfaceY;
-            if (targetY > SL + 4 || targetY < mb + 5)
+            int maxFillY = col.mappedLand ? SL + 24 : SL + 4;
+            if (targetY > maxFillY || targetY < mb + 5)
                 return false;
             int floorY = waterBottomY - 1;
             if (floorY <= mb + 3) return false;
@@ -2456,11 +2459,42 @@ private static int findGroundY(
         // (gray/black concrete already covered above)
         if(s.is(Blocks.SMOOTH_STONE_SLAB))return true;
         if(s.is(Blocks.STONE_SLAB))return true;
-        // Stairs used in buildings
+        // Stairs used in buildings & subways
         if(s.is(Blocks.OAK_STAIRS))return true;
         if(s.is(Blocks.COBBLESTONE_STAIRS))return true;
         if(s.is(Blocks.STONE_BRICK_STAIRS))return true;
+        if(s.getBlock() instanceof net.minecraft.world.level.block.StairBlock)return true;
+        if(s.is(Blocks.RAIL))return true;
         return false;
+    }
+
+    /**
+     * Deduplicates structures in a single chunk placement list by {@code (type, osmId)} (or
+     * rounded bounding-box key for {@code osmId == 0} VIDA/Microsoft footprints), preserving
+     * encounter order so overlapping tile fetches never re-place or log duplicate inputs.
+     */
+    public static List<OsmStructureIndex.OsmStructure> deduplicateStructures(
+            List<OsmStructureIndex.OsmStructure> structures) {
+        if (structures == null || structures.size() <= 1) return structures;
+        Set<String> seen = new HashSet<>(structures.size() * 2);
+        List<OsmStructureIndex.OsmStructure> out = new ArrayList<>(structures.size());
+        for (OsmStructureIndex.OsmStructure s : structures) {
+            if (s == null) continue;
+            String key;
+            if (s.osmId != 0L) {
+                key = s.type.ordinal() + ":osm:" + s.osmId;
+            } else {
+                key = s.type.ordinal() + ":geo:"
+                    + Math.round(s.minLat * 1_000_000d) + ":"
+                    + Math.round(s.minLon * 1_000_000d) + ":"
+                    + Math.round(s.maxLat * 1_000_000d) + ":"
+                    + Math.round(s.maxLon * 1_000_000d);
+            }
+            if (seen.add(key)) {
+                out.add(s);
+            }
+        }
+        return out;
     }
 
     /** Log only real repeated successful placements in the same target chunk
@@ -2475,6 +2509,7 @@ private static int findGroundY(
         int year = TerraTimeManager.getCurrentYear();
         Set<String> batch = new HashSet<>();
         int repeated = 0;
+        int dupInputs = 0;
         for (OsmStructureIndex.OsmStructure s : structures) {
             String feature;
             if (s.osmId != 0L) feature = "osm:" + s.osmId;
@@ -2485,7 +2520,8 @@ private static int findGroundY(
             String key = generation + ":" + year + ":" + chunk.x + ":" + chunk.z
                     + ":" + s.type + ":" + feature;
             if (!batch.add(key)) {
-                LOGGER.warn("PLACEMENT_TEST duplicate input chunk=[{},{}] feature={} type={}",
+                dupInputs++;
+                LOGGER.debug("PLACEMENT_TEST duplicate input chunk=[{},{}] feature={} type={}",
                         chunk.x, chunk.z, feature, s.type);
                 continue;
             }
@@ -2651,12 +2687,13 @@ for (int lx = 0; lx < 16; lx++) {
         // Note: The OsmStructureGenerator needs to be aware of the water check.
         // We pass the TerrainInfo to the generator or rely on the generator's 
         // internal check which we should now ensure mirrors this logic.
+        all = deduplicateStructures(all);
         OsmStructureGenerator structureGenerator = getStructureGenerator();
         structureGenerator.beginOwnershipCapture();
         boolean ok;
         List<GeneratedBlockOwnershipIndex.OwnedBlock> owned;
         try {
-            ok = structureGenerator.generateStructuresFromList(ch, all);
+            ok = structureGenerator.generateStructuresFromList(level, ch, all);
         } finally {
             owned = structureGenerator.endOwnershipCapture();
         }
@@ -3244,6 +3281,55 @@ for (int lx = 0; lx < 16; lx++) {
             ||b==Blocks.CALCITE||b==Blocks.DRIPSTONE_BLOCK||b==Blocks.BASALT
             ||b==Blocks.SANDSTONE||b==Blocks.RED_SANDSTONE;}
 
+    private static final ThreadLocal<boolean[]> KARST_PROTECTED_COLS = new ThreadLocal<>();
+
+    private boolean[] computeKarstTunnelShield(ChunkAccess ch, int minX, int minZ, double cLat, double cLon) {
+        boolean[] prot = new boolean[256];
+        boolean any = false;
+        var legs = MappedTunnelRoutes.forChunk(ch.getPos().x, ch.getPos().z);
+        if (!legs.isEmpty()) {
+            for (var leg : legs) {
+                var a = leg.from();
+                var b = leg.to();
+                double vx = b.x() - a.x(), vz = b.z() - a.z();
+                double len2 = vx * vx + vz * vz;
+                for (int lx = 0; lx < 16; lx++) {
+                    double px = minX + lx + 0.5;
+                    for (int lz = 0; lz < 16; lz++) {
+                        double pz = minZ + lz + 0.5;
+                        double t = len2 > 1e-6
+                            ? Math.max(0.0, Math.min(1.0, ((px - a.x()) * vx + (pz - a.z()) * vz) / len2))
+                            : 0.0;
+                        double dx = px - (a.x() + t * vx);
+                        double dz = pz - (a.z() + t * vz);
+                        if (dx * dx + dz * dz <= 81.0) { // 9-block rock shield around MappedTunnelRoutes
+                            prot[lx * 16 + lz] = true;
+                            any = true;
+                        }
+                    }
+                }
+            }
+        }
+        if (JenolanSurvey.near(minX, minZ)) {
+            for (var p : JenolanSurvey.SAMPLES) {
+                double sx = JenolanSurvey.X + p.x();
+                double sz = JenolanSurvey.Z + p.z();
+                for (int lx = 0; lx < 16; lx++) {
+                    double dx = (minX + lx + 0.5) - sx;
+                    if (Math.abs(dx) > 9.0) continue;
+                    for (int lz = 0; lz < 16; lz++) {
+                        double dz = (minZ + lz + 0.5) - sz;
+                        if (dx * dx + dz * dz <= 81.0) {
+                            prot[lx * 16 + lz] = true;
+                            any = true;
+                        }
+                    }
+                }
+            }
+        }
+        return any ? prot : null;
+    }
+
     private void carveKarstCaves(WorldGenRegion region,
             ChunkAccess ch){
         if(!realCavesEnabled())return;
@@ -3277,12 +3363,6 @@ for (int lx = 0; lx < 16; lx++) {
                         .TerrainType.INVALID
                     ||Double.isNaN(col.elevationMeters)){
                     surf[i]=SL;land[i]=false;continue;}
-                // surfaceY is the scaled world height;
-                // SL+round(elevationMeters) is WRONG above
-                // 1000 m (elevation compression) — see the
-                // NW(22) Monument Valley report: cave code
-                // believed the surface was hundreds of
-                // blocks higher than the real ground.
                 surf[i]=col.surfaceY;
                 land[i]=col.type==TerraDensityFunctions
                         .TerrainType.LAND
@@ -3290,6 +3370,9 @@ for (int lx = 0; lx < 16; lx++) {
                         .TerrainType.COASTLINE;}
 
         long carvedHere=0;
+        boolean[] shield = computeKarstTunnelShield(ch, minX, minZ, centre.latitude, centre.longitude);
+        if (shield != null) KARST_PROTECTED_COLS.set(shield);
+        try {
         final int CELL=80, REACH=362; // 220 steps at 1.6 blocks plus chamber radius.
         int gx0=Math.floorDiv(minX-REACH,CELL);
         int gx1=Math.floorDiv(minX+15+REACH,CELL);
@@ -3343,6 +3426,9 @@ for (int lx = 0; lx < 16; lx++) {
                         5.0+rng.nextDouble()*4.0,pos);
             }
           }
+        } finally {
+            KARST_PROTECTED_COLS.remove();
+        }
         if(carvedHere>0){
             long n=CAVE_CHUNKS.incrementAndGet();
             CAVE_BLOCKS.addAndGet(carvedHere);
@@ -3445,6 +3531,11 @@ for (int lx = 0; lx < 16; lx++) {
                 for(int y=y0;y<=top;y++){
                     pos.set(bx,y,bz);
                     if(!ch.getBlockState(pos).isAir())ch.setBlockState(pos,AIR,false);
+                }
+                // Ensure solid floor under mapped tunnel roadbed
+                pos.set(bx,y0-1,bz);
+                if(ch.getBlockState(pos).isAir()){
+                    ch.setBlockState(pos,y0-1<=0?DEEPSLATE:STONE,false);
                 }
             }
     }
@@ -3773,10 +3864,11 @@ for (int lx = 0; lx < 16; lx++) {
             return 0;
         if(y1<MY+8||y0>XY-16)return 0;
         double rr=Math.max(rx,rz);
+        boolean[] prot = KARST_PROTECTED_COLS.get();
         for(int bx=Math.max(x0,minX);bx<=Math.min(x1,minX+15);bx++)
           for(int bz=Math.max(z0,minZ);bz<=Math.min(z1,minZ+15);bz++){
             int ci=(bx-minX)*16+(bz-minZ);
-            if(!land[ci])continue;
+            if(!land[ci]||(prot!=null&&prot[ci]))continue;
             int topHere=surf[ci]-8;
             for(int by=Math.max(y0,MY+4);
                     by<=Math.min(y1,XY-8);by++){
@@ -3937,13 +4029,23 @@ for (int lx = 0; lx < 16; lx++) {
 
 
     // ── BIOME DECORATION ──────────────────────────────────────
+    private record PendingElevationGrid(short[] groundY, short[] waterY, int[] elevCm) {}
+    private final ConcurrentHashMap<Long, PendingElevationGrid> pendingElevations =
+        new ConcurrentHashMap<>();
+
     @Override
     public void applyBiomeDecoration(WorldGenLevel lvl,
             ChunkAccess ch,StructureManager sm){
         resolveConfig();
-        retryWaterIfNeeded(lvl,ch);
         int cx=ch.getPos().x,cz=ch.getPos().z;
         long k=ck(cx,cz);
+        PendingElevationGrid pendElev = pendingElevations.remove(k);
+        if (pendElev != null) {
+            net.buildtheearth.terraplusplus.generator.osm.OsmBlockAttributionIndex
+                .recordChunkElevation(lvl.getLevel(), ch.getPos(),
+                    pendElev.groundY(), pendElev.waterY(), pendElev.elevCm());
+        }
+        retryWaterIfNeeded(lvl,ch);
         boolean markCurrentYear=false;
 
         if(isDecorationPlaced(ch)){
@@ -4226,14 +4328,27 @@ for (int lx = 0; lx < 16; lx++) {
                     LOGGER.debug(
                         "gen appetizer [{},{}]: {}",
                         cx,cz,e.getMessage());}
+            }else if(retry&&!all.isEmpty()&&APPETIZER_SERVING
+                    &&!getStructureIndex().areTilesLoaded(
+                        mnLa,mxLa,mnLo,mxLo)){
+                net.buildtheearth.terraplusplus
+                    .generator.historical
+                    .ProvisionalServing.markServed(
+                        cx,cz,
+                        (mnLa+mxLa)/2,
+                        (mnLo+mxLo)/2,all.size());
             }
             if(!all.isEmpty()){
+                all = deduplicateStructures(all);
                 boolean success=getStructureGenerator()
-                    .generateStructuresFromList(ch,all);
+                    .generateStructuresFromList(lvl,ch,all);
                 if(success){
                     placementDuplicateTest(ch.getPos(), all);
                     markDecorationPlaced(ch);
-                    markCurrentYear=true;
+                    // Never stamp the durable current-year ledger while OSM/OHM
+                    // is still pending (retry == true): otherwise a cold-start
+                    // appetizer chunk looks permanently up-to-date on reload.
+                    markCurrentYear=!retry;
                     LOGGER.info(
                         "[TerraStruct] PLACED chunk "
                         +"[{},{}] osm={} vida={} "
@@ -4281,6 +4396,8 @@ for (int lx = 0; lx < 16; lx++) {
             MicrosoftIndex.MicrosoftBuilding m,
             List<OsmStructureIndex.OsmStructure> blk){
         for(var o:blk){
+            if(o.tunnel||o.underground)
+                continue;
             if(o.nodes==null||o.nodes.length<2)
                 continue;
             if(o.type==OsmStructureIndex
@@ -5946,49 +6063,53 @@ for (int lx = 0; lx < 16; lx++) {
                         TerraDensityFunctions
                             .InvalidReason.NONE,null);
                 h[gx][gz]=by;os[gx][gz]=by;}
-        var s2=new TerraDensityFunctions
-            .TerrainType[G][G];
-        for(int gx=0;gx<G;gx++)
-            for(int gz=0;gz<G;gz++)
-                s2[gx][gz]=c[gx][gz].type;
-        for(int gx=1;gx<G-1;gx++)
-            for(int gz=1;gz<G-1;gz++){
-                var ct=s2[gx][gz];
-                if(ct!=TerraDensityFunctions
-                        .TerrainType.OCEAN
-                    &&ct!=TerraDensityFunctions
-                        .TerrainType.SHALLOW_WATER)
-                    continue;
-                if(c[gx][gz].mappedSea
-                    ||c[gx][gz].elevationMeters<=WEM)
-                    continue;
-                boolean hon=false;int hs=0,hc=0;
-                for(int dx=-1;dx<=1;dx++)
-                    for(int dz=-1;dz<=1;dz++){
-                        if(dx==0&&dz==0)continue;
-                        var nt=s2[gx+dx][gz+dz];
-                        if(nt==TerraDensityFunctions
-                                .TerrainType.OCEAN
-                            ||nt==TerraDensityFunctions
-                                .TerrainType
-                                .SHALLOW_WATER){
-                            if(c[gx+dx][gz+dz].mappedSea
-                                    ||c[gx+dx][gz+dz]
-                                    .elevationMeters
-                                    <=WEM)hon=true;}
-                        else{hs+=h[gx+dx][gz+dz];hc++;}}
-                if(hon||hc==0)continue;
-                int by=Math.max(mb+4,hs/hc);
-                c[gx][gz]=new TerraDensityFunctions
-                    .TerrainColumn(
-                        TerraDensityFunctions
-                            .TerrainType.LAND,
-                        c[gx][gz].elevationMeters,by,
-                        c[gx][gz].latitude,
-                        c[gx][gz].longitude,
-                        TerraDensityFunctions
-                            .InvalidReason.NONE,null);
-                h[gx][gz]=by;os[gx][gz]=by;}}
+        for(int pass=0;pass<6;pass++){
+            var s2=new TerraDensityFunctions
+                .TerrainType[G][G];
+            for(int gx=0;gx<G;gx++)
+                for(int gz=0;gz<G;gz++)
+                    s2[gx][gz]=c[gx][gz].type;
+            boolean changed=false;
+            for(int gx=1;gx<G-1;gx++)
+                for(int gz=1;gz<G-1;gz++){
+                    var ct=s2[gx][gz];
+                    if(ct!=TerraDensityFunctions
+                            .TerrainType.OCEAN
+                        &&ct!=TerraDensityFunctions
+                            .TerrainType.SHALLOW_WATER)
+                        continue;
+                    if(c[gx][gz].mappedSea
+                        ||c[gx][gz].elevationMeters<=WEM)
+                        continue;
+                    boolean hon=false;int hs=0,hc=0;
+                    for(int dx=-1;dx<=1;dx++)
+                        for(int dz=-1;dz<=1;dz++){
+                            if(dx==0&&dz==0)continue;
+                            var nt=s2[gx+dx][gz+dz];
+                            if(nt==TerraDensityFunctions
+                                    .TerrainType.OCEAN
+                                ||nt==TerraDensityFunctions
+                                    .TerrainType
+                                    .SHALLOW_WATER){
+                                if(c[gx+dx][gz+dz].mappedSea
+                                        ||c[gx+dx][gz+dz]
+                                        .elevationMeters
+                                        <=WEM)hon=true;}
+                            else{hs+=h[gx+dx][gz+dz];hc++;}}
+                    if(hon||hc==0)continue;
+                    int by=Math.max(mb+4,hs/hc);
+                    c[gx][gz]=new TerraDensityFunctions
+                        .TerrainColumn(
+                            TerraDensityFunctions
+                                .TerrainType.LAND,
+                            c[gx][gz].elevationMeters,by,
+                            c[gx][gz].latitude,
+                            c[gx][gz].longitude,
+                            TerraDensityFunctions
+                                .InvalidReason.NONE,null);
+                    h[gx][gz]=by;os[gx][gz]=by;
+                    changed=true;}
+            if(!changed)break;}}
 
     /**
      * Shore shape pass (Step 4 shore-shape fix, NW16): the
@@ -6016,7 +6137,9 @@ for (int lx = 0; lx < 16; lx++) {
             int[][] h,int[][] os,int mb,
             boolean coastData,int cx,int cz){
         int flips=0;
-        for(int pass=0;pass<6;pass++){
+        int maxPasses = coastData ? 6 : 8;
+        int rad = coastData ? 1 : 2;
+        for(int pass=0;pass<maxPasses;pass++){
             boolean[][] sea=new boolean[G][G];
             boolean[][] lan=new boolean[G][G];
             for(int gx=0;gx<G;gx++)
@@ -6035,8 +6158,8 @@ for (int lx = 0; lx < 16; lx++) {
                         ||t==TerraDensityFunctions
                             .TerrainType.COASTLINE;}
             int passFlips=0;
-            for(int gx=1;gx<G-1;gx++)
-                for(int gz=1;gz<G-1;gz++){
+            for(int gx=rad;gx<G-rad;gx++)
+                for(int gz=rad;gz<G-rad;gz++){
                     var col=c[gx][gz];
                     boolean isSea=sea[gx][gz];
                     boolean isLand=col.type
@@ -6044,16 +6167,28 @@ for (int lx = 0; lx < 16; lx++) {
                             .TerrainType.LAND;
                     if(!isSea&&!isLand)continue;
                     int opp8=0,opp4=0;
-                    for(int dx=-1;dx<=1;dx++)
-                        for(int dz=-1;dz<=1;dz++){
+                    int oppWide=0,totWide=0;
+                    for(int dx=-rad;dx<=rad;dx++)
+                        for(int dz=-rad;dz<=rad;dz++){
                             if(dx==0&&dz==0)continue;
+                            int d2=dx*dx+dz*dz;
+                            if(rad==2&&d2>5)continue; // circular 5x5 kernel (20 neighbours)
                             boolean o=isSea
                                 ?lan[gx+dx][gz+dz]
                                 :sea[gx+dx][gz+dz];
-                            if(o){opp8++;
-                                if(dx==0||dz==0)opp4++;}}
+                            int w=(d2<=2)?2:1;
+                            totWide+=w;
+                            if(o){
+                                oppWide+=w;
+                                if(Math.abs(dx)<=1&&Math.abs(dz)<=1){
+                                    opp8++;
+                                    if(dx==0||dz==0)opp4++;
+                                }
+                            }}
                     double el=col.elevationMeters;
-                    boolean vote=opp8>=5||opp4==4;
+                    boolean vote = coastData
+                        ? (opp8>=5||opp4==4)
+                        : (oppWide * 2 > totWide + 2 || opp8>=5 || opp4==4);
                     boolean single=opp8==8;
                     if(isSea){
                         if(el<-12.0)continue;
@@ -6632,7 +6767,38 @@ for (int lx = 0; lx < 16; lx++) {
                         case COASTLINE->pLand(ch,p,bx,
                             bz,sf,cl.elevationMeters,
                             mb,nw,lw,ws,sh,rk,mappedGround(groundAreas,
-                                    cl.latitude,cl.longitude,bx,bz));}}}
+                                    cl.latitude,cl.longitude,bx,bz));}}
+            // Record 16x16 DEM elevation (cm), terraced groundY, and waterY per column
+            // for OsmBlockAttributionIndex V3 (/terraosm & structural Y-level checks).
+            short[] colGroundY = new short[256];
+            short[] colWaterY = new short[256];
+            int[] colElevCm = new int[256];
+            for (int lx = 0; lx < 16; lx++) {
+                for (int lz = 0; lz < 16; lz++) {
+                    int gx = lx + B, gz = lz + B;
+                    var cl = cols[gx][gz];
+                    int idx16 = net.buildtheearth.terraplusplus.generator.osm.OsmBlockAttributionIndex
+                        .columnIndex(lx, lz);
+                    colGroundY[idx16] = (short) ht[gx][gz];
+                    boolean hasW = isTransitionWater(cl.type);
+                    colWaterY[idx16] = hasW
+                        ? (short) transitionWaterSurface(cl.type, osy[gx][gz])
+                        : net.buildtheearth.terraplusplus.generator.osm.OsmBlockAttributionIndex.NO_WATER_Y;
+                    colElevCm[idx16] = Double.isFinite(cl.elevationMeters)
+                        ? (int) Math.round(cl.elevationMeters * 100.0)
+                        : net.buildtheearth.terraplusplus.generator.osm.OsmBlockAttributionIndex.NO_ELEV_CM;
+                }
+            }
+            pendingElevations.put(ck(ch.getPos().x, ch.getPos().z),
+                new PendingElevationGrid(colGroundY, colWaterY, colElevCm));
+            try {
+                var srv = net.minecraftforge.server.ServerLifecycleHooks.getCurrentServer();
+                if (srv != null && srv.overworld() != null) {
+                    net.buildtheearth.terraplusplus.generator.osm.OsmBlockAttributionIndex
+                        .recordChunkElevation(srv.overworld(), ch.getPos(), colGroundY, colWaterY, colElevCm);
+                }
+            } catch (Throwable ignored) {}
+        }
         catch(Exception ex){
             LOGGER.error("Chunk [{},{}] FAILED: {}",
                 ch.getPos().x,ch.getPos().z,
@@ -6992,6 +7158,52 @@ for (int lx = 0; lx < 16; lx++) {
                         lx,lz,
                         e.getMessage());}}}
 
+    private static final net.buildtheearth.terraminusminus.dataset.builtin.Soil SOIL_DATA =
+        new net.buildtheearth.terraminusminus.dataset.builtin.Soil();
+
+    /**
+     * Maps USDA Soil Suborder from {@code soil.gz} (10800x5400) to the subsurface
+     * soil profile ({@code sy-3 .. sy-1}) without conflicting with {@code EsaWorldCover}
+     * on the surface block ({@code sy}) or {@code UndergroundGeology} in bedrock.
+     */
+    private BlockState resolveSoilSubSurfaceBlock(int x, int z, double el, int bt, double rg) {
+        try {
+            var d = getDf();
+            if (d != null && d.isProjectionLoaded()) {
+                double[] geo = d.toGeo(x, z);
+                if (geo != null && Double.isFinite(geo[0]) && Double.isFinite(geo[1])
+                        && geo[1] >= -90 && geo[1] <= 90 && geo[0] >= -180 && geo[0] <= 180) {
+                    int soilCode = (int) Math.round(SOIL_DATA.getAsync(geo[0], geo[1]).join());
+                    if (soilCode >= 5 && soilCode <= 9) { // Histosols (peat / bog soil)
+                        return MUD;
+                    }
+                    if (soilCode >= 1 && soilCode <= 4) { // Gelisols (permafrost soil)
+                        return Blocks.COARSE_DIRT.defaultBlockState();
+                    }
+                    if (soilCode >= 10 && soilCode <= 15) { // Spodosols (acidic conifer forest soil)
+                        return Blocks.COARSE_DIRT.defaultBlockState();
+                    }
+                    if (soilCode >= 16 && soilCode <= 20) { // Andisols (volcanic ash soil)
+                        return Blocks.ROOTED_DIRT.defaultBlockState();
+                    }
+                    if (soilCode >= 21 && soilCode <= 26) { // Oxisols (tropical red laterite subsoil)
+                        return Blocks.COARSE_DIRT.defaultBlockState();
+                    }
+                    if (soilCode >= 50 && soilCode <= 56) { // Aridisols (desert subsoil)
+                        return SANDSTONE;
+                    }
+                    if (soilCode >= 95 && soilCode <= 97) { // Shifting sand
+                        return SAND;
+                    }
+                    if (soilCode == 98) { // Bare rock / salt
+                        return STONE;
+                    }
+                }
+            }
+        } catch (Exception ignored) {}
+        return TerraDensityFunctions.getSubSurfaceBlock(el, bt, rg);
+    }
+
     // ── LAND / RIVER / LAKE / UNDERWATER ─────────────────────
     private void pLand(ChunkAccess c,
             BlockPos.MutableBlockPos p,
@@ -7064,8 +7276,7 @@ for (int lx = 0; lx < 16; lx++) {
             :STONE;
         var sb=mappedSurface!=null?mappedSurface:shoreSub!=null?shoreSub
             :rocky?rockTop
-            :TerraDensityFunctions
-                .getSubSurfaceBlock(el,bt,rg);
+            :resolveSoilSubSurfaceBlock(x,z,el,bt,rg);
         for(int y=Math.max(mb+1,sy-3);y<sy;y++){
             p.set(x,y,z);
             c.setBlockState(p,sb,false);}
@@ -7196,6 +7407,29 @@ for (int lx = 0; lx < 16; lx++) {
             p.set(x,y,z);
             c.setBlockState(p,WATER,false);}}
 
+    private static final net.buildtheearth.terraminusminus.dataset.builtin.Climate.Temperature CORAL_CLIMATE_TEMP =
+        new net.buildtheearth.terraminusminus.dataset.builtin.Climate.Temperature();
+
+    public static boolean isCoralReefClimate(double lat, double meanAnnualTempC) {
+        return Double.isFinite(lat) && Math.abs(lat) <= 30.0
+            && Double.isFinite(meanAnnualTempC) && meanAnnualTempC >= 20.0;
+    }
+
+    private boolean allowCoralReefAt(int x, int z) {
+        try {
+            double[] geo = getDf().toGeo(x, z);
+            if (geo == null || geo.length < 2) return false;
+            double lon = geo[0], lat = geo[1];
+            if (!Double.isFinite(lat) || !Double.isFinite(lon) || Math.abs(lat) > 30.0) {
+                return false;
+            }
+            double temp = CORAL_CLIMATE_TEMP.getAsync(lon, lat).join();
+            return isCoralReefClimate(lat, temp);
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
     private int pUWD(ChunkAccess c,
             BlockPos.MutableBlockPos p,
             int x,int z,int fy,double dp){
@@ -7215,7 +7449,7 @@ for (int lx = 0; lx < 16; lx++) {
                     p.set(x,fy+2,z);
                     c.setBlockState(p,TSGU,false);
                     ws=fy+3;}
-                else if(ch2<45&&fy+1<=SL){
+                else if(ch2<45&&fy+1<=SL&&allowCoralReefAt(x,z)){
                     p.set(x,fy,z);
                     c.setBlockState(p,
                         TerraDensityFunctions
@@ -7232,7 +7466,7 @@ for (int lx = 0; lx < 16; lx++) {
                     p.set(x,fy+1,z);
                     c.setBlockState(p,SEAGRASS,false);
                     ws=fy+2;}
-                else if(ch2<48&&fy+1<=SL){
+                else if(ch2<48&&fy+1<=SL&&allowCoralReefAt(x,z)){
                     p.set(x,fy,z);
                     c.setBlockState(p,
                         TerraDensityFunctions

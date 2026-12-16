@@ -1,0 +1,8 @@
+-encoding
+UTF-8
+-proc:none
+-d
+/tmp/chk_b
+-sourcepath
+src/main/java
+/tmp/bk/net/buildtheearth/terraplusplus/generator/osm/OsmStructureIndex.java

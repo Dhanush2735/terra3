@@ -1,0 +1,10 @@
+-Xmaxerrs
+100000
+-encoding
+UTF-8
+-proc:none
+-d
+/tmp/cb_OsmStructureIndex
+-sourcepath
+src/main/java
+/tmp/bk/net/buildtheearth/terraplusplus/generator/osm/OsmStructureIndex.java

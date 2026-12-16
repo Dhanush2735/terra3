@@ -28,6 +28,7 @@ import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
+import net.buildtheearth.terraplusplus.generator.osm.OsmLayerRules;
 import net.buildtheearth.terraplusplus.generator.util.OverpassRateLimiter;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -2054,6 +2055,19 @@ public class OsmWaterIndex {
         String landuse  = getTag(tags, "landuse");
         String wetland  = getTag(tags, "wetland");
         String name     = getTag(tags, "name");
+
+        // Key:layer + tunnel/covered/location rule (OSM Wiki):
+        // Culverts, piped drains, covered channels, and underground
+        // waterways flow beneath roads and buildings — never carve
+        // them as open-air rivers. Bare layer=-1 WITHOUT tunnel/
+        // covered/location=underground stays a normal surface river.
+        if (OsmLayerRules.isSubsurfaceWaterway(
+                waterway,
+                getTag(tags, "tunnel"),
+                getTag(tags, "covered"),
+                getTag(tags, "location"))) {
+            return null;
+        }
 
         WaterBodyInfo.WaterType type = null;
         boolean isArea = false;

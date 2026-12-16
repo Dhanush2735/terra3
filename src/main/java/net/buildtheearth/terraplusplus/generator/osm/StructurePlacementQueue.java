@@ -188,7 +188,9 @@ public class StructurePlacementQueue {
         if (queuedChunks.putIfAbsent(key, Boolean.TRUE) != null) return;
 
         // ── Enqueue ───────────────────────────────────────────────────
-        PlacementEntry entry = new PlacementEntry(chunkX, chunkZ, structures, tileLat, tileLon);
+        List<OsmStructureIndex.OsmStructure> deduped =
+            net.buildtheearth.terraplusplus.generator.TerraChunkGenerator.deduplicateStructures(structures);
+        PlacementEntry entry = new PlacementEntry(chunkX, chunkZ, deduped, tileLat, tileLon);
         activeQueue.offerLast(entry);
         queueSize.incrementAndGet();
         totalEnqueued.incrementAndGet();

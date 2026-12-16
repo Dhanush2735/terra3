@@ -1,0 +1,137 @@
+[16:27:24] [main/INFO]: BTE projection loaded: ScaleProjectionTransform
+[16:27:24] [main/INFO]: CACHE ROOT: /home/user/B/terra3/terra_cache (via user.dir (FMLPaths.GAMEDIR null), cwd was /home/user/B/terra3)
+[16:27:24] [main/INFO]: CACHE MARKER: SURVIVOR ? previous session's marker intact (written 2026-12-02T12:13:45.302430180Z). Disk persistence WORKS.
+[16:27:24] [main/INFO]: TerraDensityFunctions: zoom=15 projection=true coastLand=2.0m coastOcean=-1.0m snap=1.0m universe=prime
+[16:27:24] [main/INFO]: [TerraStruct] PLACING chunk [0,0] structures=2
+[16:27:24] [main/INFO]: TUNNEL SHAPE: 9001 'Concourse -1' -> PEDESTRIAN_SUBWAY (layer=-1, level=-1, effLvl=1, depth=8b, len=20m)
+[16:27:24] [main/INFO]: TUNNEL SHAPE: 9002 'Short Entrance' -> SUBWAY_STAIRS (layer=-1, level=-1;0, lowOff=12b, highOff=0b, rise=12b, rawLen=5m, effLen=15m, escalator=false)
+[16:27:24] [main/INFO]: [TerraStruct] PLACING chunk [1,0] structures=2
+[16:27:24] [main/INFO]: [TerraStruct] PLACING chunk [0,0] structures=1
+[16:27:24] [main/INFO]: TUNNEL SHAPE: 9003 'Lower Transfer' -> SUBWAY_STAIRS (layer=-2, level=-2;-1, lowOff=20b, highOff=12b, rise=8b, rawLen=10m, effLen=10m, escalator=false)
+[16:27:24] [main/INFO]: [TerraStruct] PLACING chunk [0,0] structures=2
+[16:27:24] [main/INFO]: TUNNEL SHAPE: 9004 'Untagged Escalator Entrance' -> SUBWAY_STAIRS (layer=0, level=null, lowOff=12b, highOff=0b, rise=12b, rawLen=12m, effLen=15m, escalator=true)
+[16:27:24] [main/INFO]: [TerraStruct] PLACING chunk [1,0] structures=2
+[16:27:24] [main/INFO]: [TerraStruct] PLACING chunk [0,0] structures=2
+[16:27:24] [main/INFO]: [TerraStruct] PLACING chunk [0,0] structures=2
+[16:27:24] [main/INFO]: BTE projection loaded: ScaleProjectionTransform
+[16:27:24] [main/INFO]: TerraDensityFunctions: zoom=15 projection=true coastLand=2.0m coastOcean=-1.0m snap=1.0m universe=prime
+[16:27:24] [main/INFO]: [TerraStruct] PLACING chunk [0,0] structures=1
+[16:27:24] [main/INFO]: BTE projection loaded: ScaleProjectionTransform
+[16:27:24] [main/INFO]: TerraDensityFunctions: zoom=15 projection=true coastLand=2.0m coastOcean=-1.0m snap=1.0m universe=prime
+[16:27:24] [main/INFO]: [TerraStruct] PLACING chunk [-2,-1] structures=5
+[16:27:24] [main/INFO]: [TerraStruct] PLACING chunk [-2,0] structures=5
+[16:27:24] [main/INFO]: TUNNEL SHAPE: 9104 'Short 3m Transfer' -> SUBWAY_STAIRS (layer=-2, level=-2.5;-1, lowOff=24b, highOff=12b, rise=12b, rawLen=3m, effLen=22m, escalator=false)
+[16:27:24] [main/INFO]: [TerraStruct] PLACING chunk [-2,1] structures=5
+[16:27:24] [main/INFO]: [TerraStruct] PLACING chunk [-1,-1] structures=5
+[16:27:24] [main/INFO]: [TerraStruct] PLACING chunk [-1,0] structures=5
+[16:27:24] [main/INFO]: TUNNEL SHAPE: 9103 'Mezzanine -2.5' -> PEDESTRIAN_SUBWAY (layer=-2, level=-2.5, effLvl=2, depth=20b, len=12m)
+[16:27:24] [main/INFO]: [TerraStruct] PLACING chunk [-1,1] structures=5
+[16:27:24] [main/INFO]: [TerraStruct] PLACING chunk [0,-1] structures=5
+[16:27:24] [main/INFO]: [TerraStruct] PLACING chunk [0,0] structures=5
+[16:27:24] [main/INFO]: TUNNEL SHAPE: 9101 'Concourse -1' -> PEDESTRIAN_SUBWAY (layer=-1, level=-1, effLvl=1, depth=8b, len=16m)
+[16:27:24] [main/INFO]: TUNNEL SHAPE: 9102 'Bank Entrance' -> SUBWAY_STAIRS (layer=-1, level=-1;0, lowOff=12b, highOff=0b, rise=12b, rawLen=14m, effLen=15m, escalator=false)
+[16:27:24] [main/INFO]: [TerraStruct] PLACING chunk [0,1] structures=5
+[16:27:24] [main/INFO]: [TerraStruct] PLACING chunk [1,-1] structures=5
+[16:27:24] [main/INFO]: [TerraStruct] PLACING chunk [1,0] structures=5
+[16:27:24] [main/INFO]: [TerraStruct] PLACING chunk [1,1] structures=5
+[16:27:25] [main/INFO]: [TerraStruct] PLACING chunk [2,-1] structures=5
+[16:27:25] [main/INFO]: [TerraStruct] PLACING chunk [2,0] structures=5
+[16:27:25] [main/INFO]: [TerraStruct] PLACING chunk [2,1] structures=5
+[16:27:25] [main/INFO]: [TerraStruct] PLACING chunk [0,0] structures=5
+[16:27:25] [main/INFO]: TUNNEL SHAPE: 9202 'Corridor A' -> PEDESTRIAN_SUBWAY (layer=-2, level=null, effLvl=2, depth=16b, len=4m)
+[16:27:25] [main/INFO]: TUNNEL SHAPE: 9201 'Northern Line Platform 9' -> SUBWAY_TUBE (layer=-5, level=-6, effLvl=5, depth=48b, len=26m)
+[16:27:25] [main/INFO]: TUNNEL SHAPE: 9204 'Untagged Equal-Corridor Escalator' -> SUBWAY_STAIRS (layer=-2, level=null, lowOff=20b, highOff=12b, rise=8b, rawLen=12m, effLen=12m, escalator=true)
+[16:27:25] [main/INFO]: TUNNEL SHAPE: 9205 '0.1-Level Stair' -> SUBWAY_STAIRS (layer=-1, level=-1.5;-1.4, lowOff=16b, highOff=15b, rise=1b, rawLen=4m, effLen=4m, escalator=false)
+[16:27:25] [main/INFO]: [TerraStruct] PLACING chunk [1,0] structures=5
+[16:27:25] [main/INFO]: TUNNEL SHAPE: 9203 'Corridor B' -> PEDESTRIAN_SUBWAY (layer=-2, level=null, effLvl=2, depth=16b, len=6m)
+[16:27:25] [main/INFO]: [TerraStruct] PLACING chunk [-2,-1] structures=5
+[16:27:25] [main/INFO]: [TerraStruct] PLACING chunk [-2,0] structures=5
+[16:27:25] [main/INFO]: TUNNEL SHAPE: 9303 'Main 14m Escalator' -> SUBWAY_STAIRS (layer=-2, level=-3;-1, lowOff=28b, highOff=12b, rise=16b, rawLen=14m, effLen=37m, escalator=true)
+[16:27:25] [main/INFO]: [TerraStruct] PLACING chunk [-2,1] structures=5
+[16:27:25] [main/INFO]: [TerraStruct] PLACING chunk [-1,-1] structures=5
+[16:27:25] [main/INFO]: TUNNEL SHAPE: 9305 'Crossing Stair Over Flight' -> SUBWAY_STAIRS (layer=-2, level=-2;-1, lowOff=20b, highOff=12b, rise=8b, rawLen=15m, effLen=15m, escalator=false)
+[16:27:25] [main/INFO]: [TerraStruct] PLACING chunk [-1,0] structures=5
+[16:27:25] [main/INFO]: [TerraStruct] PLACING chunk [-1,1] structures=5
+[16:27:25] [main/INFO]: [TerraStruct] PLACING chunk [0,-1] structures=5
+[16:27:25] [main/INFO]: [TerraStruct] PLACING chunk [0,0] structures=5
+[16:27:25] [main/INFO]: TUNNEL SHAPE: 9301 'Hall -3' -> PEDESTRIAN_SUBWAY (layer=-3, level=-3, effLvl=3, depth=24b, len=12m)
+[16:27:25] [main/INFO]: TUNNEL SHAPE: 9304 'Crossing Stair' -> SUBWAY_STAIRS (layer=-2, level=-2;-1, lowOff=20b, highOff=12b, rise=8b, rawLen=10m, effLen=10m, escalator=false)
+[16:27:25] [main/INFO]: [TerraStruct] PLACING chunk [0,1] structures=5
+[16:27:25] [main/INFO]: [TerraStruct] PLACING chunk [1,-1] structures=5
+[16:27:25] [main/INFO]: [TerraStruct] PLACING chunk [1,0] structures=5
+[16:27:25] [main/INFO]: TUNNEL SHAPE: 9302 'Hall -1' -> PEDESTRIAN_SUBWAY (layer=-1, level=-1, effLvl=1, depth=8b, len=12m)
+[16:27:25] [main/INFO]: [TerraStruct] PLACING chunk [1,1] structures=5
+[16:27:25] [main/INFO]: [TerraStruct] PLACING chunk [0,0] structures=1
+[16:27:25] [main/INFO]: [TerraStruct] PLACING chunk [0,1] structures=1
+[16:27:25] [main/INFO]: [TerraStruct] PLACING chunk [1,0] structures=1
+[16:27:25] [main/INFO]: [TerraStruct] PLACING chunk [1,1] structures=1
+[16:27:25] [main/INFO]: BTE projection loaded: ScaleProjectionTransform
+[16:27:25] [main/INFO]: TerraDensityFunctions: zoom=15 projection=true coastLand=2.0m coastOcean=-1.0m snap=1.0m universe=prime
+[16:27:25] [main/INFO]: [TerraStruct] PLACING chunk [0,0] structures=2
+[16:27:25] [main/INFO]: TUNNEL SHAPE: 9501 'Northern Line Over Aquifer' -> SUBWAY_TUBE (layer=-5, level=-6, effLvl=5, depth=48b, len=27m)
+[16:27:25] [main/INFO]: TUNNEL SHAPE: 9502 'Concourse Over Aquifer' -> PEDESTRIAN_SUBWAY (layer=-1, level=-1, effLvl=1, depth=8b, len=27m)
+[16:27:25] [main/INFO]: [TerraStruct] PLACING chunk [1,0] structures=2
+[16:27:25] [main/INFO]: BTE projection loaded: ScaleProjectionTransform
+[16:27:25] [main/INFO]: TerraDensityFunctions: zoom=15 projection=true coastLand=2.0m coastOcean=-1.0m snap=1.0m universe=prime
+[16:27:25] [main/INFO]: [TerraStruct] PLACING chunk [0,0] structures=3
+[16:27:25] [main/INFO]: TUNNEL SHAPE: 9601 'Deep Platform -5' -> PEDESTRIAN_SUBWAY (layer=-5, level=-5, effLvl=5, depth=40b, len=14m)
+[16:27:25] [main/INFO]: TUNNEL SHAPE: 9603 'Diagonal Northern Escalator' -> SUBWAY_STAIRS (layer=-5, level=-5;-1, lowOff=44b, highOff=12b, rise=36b, rawLen=17m, effLen=60m, escalator=true)
+[16:27:25] [main/INFO]: TUNNEL SHAPE: 9602 'Upper Hall -1' -> PEDESTRIAN_SUBWAY (layer=-1, level=-1, effLvl=1, depth=8b, len=11m)
+[16:27:25] [main/INFO]: [TerraStruct] PLACING chunk [-3,-3] structures=2
+[16:27:25] [main/INFO]: [TerraStruct] PLACING chunk [-3,-2] structures=2
+[16:27:25] [main/INFO]: [TerraStruct] PLACING chunk [-3,-1] structures=2
+[16:27:25] [main/INFO]: [TerraStruct] PLACING chunk [-3,0] structures=3
+[16:27:25] [main/INFO]: [TerraStruct] PLACING chunk [-3,1] structures=3
+[16:27:25] [main/INFO]: [TerraStruct] PLACING chunk [-2,-3] structures=2
+[16:27:25] [main/INFO]: [TerraStruct] PLACING chunk [-2,-2] structures=2
+[16:27:25] [main/INFO]: [TerraStruct] PLACING chunk [-2,-1] structures=2
+[16:27:25] [main/INFO]: [TerraStruct] PLACING chunk [-2,0] structures=3
+[16:27:25] [main/INFO]: [TerraStruct] PLACING chunk [-2,1] structures=3
+[16:27:25] [main/INFO]: [TerraStruct] PLACING chunk [-1,-3] structures=2
+[16:27:25] [main/INFO]: [TerraStruct] PLACING chunk [-1,-2] structures=2
+[16:27:25] [main/INFO]: [TerraStruct] PLACING chunk [-1,-1] structures=2
+[16:27:25] [main/INFO]: [TerraStruct] PLACING chunk [-1,0] structures=3
+[16:27:25] [main/INFO]: [TerraStruct] PLACING chunk [-1,1] structures=3
+[16:27:26] [main/INFO]: [TerraStruct] PLACING chunk [0,-3] structures=3
+[16:27:26] [main/INFO]: [TerraStruct] PLACING chunk [0,-2] structures=3
+[16:27:26] [main/INFO]: [TerraStruct] PLACING chunk [0,-1] structures=3
+[16:27:26] [main/INFO]: [TerraStruct] PLACING chunk [0,1] structures=3
+[16:27:26] [main/INFO]: [TerraStruct] PLACING chunk [1,-3] structures=3
+[16:27:26] [main/INFO]: [TerraStruct] PLACING chunk [1,-2] structures=3
+[16:27:26] [main/INFO]: [TerraStruct] PLACING chunk [1,-1] structures=3
+[16:27:26] [main/INFO]: [TerraStruct] PLACING chunk [1,0] structures=3
+[16:27:26] [main/INFO]: [TerraStruct] PLACING chunk [1,1] structures=3
+[16:27:26] [main/INFO]: [TerraStruct] PLACING chunk [0,0] structures=1
+[16:27:26] [main/INFO]: [TerraStruct] PLACING chunk [0,1] structures=1
+[16:27:26] [main/INFO]: [TerraStruct] PLACING chunk [1,0] structures=1
+[16:27:26] [main/INFO]: [TerraStruct] PLACING chunk [1,1] structures=1
+[16:27:26] [main/INFO]: BTE projection loaded: ScaleProjectionTransform
+[16:27:26] [main/INFO]: TerraDensityFunctions: zoom=15 projection=true coastLand=2.0m coastOcean=-1.0m snap=1.0m universe=prime
+[16:27:26] [main/INFO]: [TerraStruct] PLACING chunk [0,0] structures=2
+[16:27:26] [main/INFO]: [TerraStruct] PLACING chunk [0,1] structures=2
+[16:27:26] [main/INFO]: [TerraStruct] PLACING chunk [1,0] structures=2
+[16:27:26] [main/INFO]: [TerraStruct] PLACING chunk [1,1] structures=2
+[16:27:26] [main/INFO]: Upgraded OSM block mapping config at /home/user/B/terra3/config/terraplusplus-osm-blocks.json to version 4
+[16:27:26] [main/INFO]: OsmStructureIndex init (disk=true, endpoints=3, threads=4)
+[16:27:26] [main/INFO]: BTE projection loaded: ScaleProjectionTransform
+[16:27:26] [main/INFO]: TerraDensityFunctions: zoom=15 projection=true coastLand=2.0m coastOcean=-1.0m snap=1.0m universe=prime
+[16:27:26] [main/INFO]: [TerraStruct] PLACING chunk [0,0] structures=4
+[16:27:26] [main/INFO]: [TerraStruct] PLACING chunk [0,0] structures=3
+[16:27:26] [main/INFO]: [TerraStruct] PLACING chunk [0,0] structures=6
+[16:27:26] [main/INFO]: [TerraStruct] PLACING chunk [0,0] structures=6
+[16:27:26] [main/INFO]: BTE projection loaded: ScaleProjectionTransform
+[16:27:26] [main/INFO]: TerraDensityFunctions: zoom=15 projection=true coastLand=2.0m coastOcean=-1.0m snap=1.0m universe=prime
+[16:27:26] [main/INFO]: [TerraStruct] PLACING chunk [0,0] structures=2
+[16:27:26] [main/INFO]: [TerraStruct] PLACING chunk [0,0] structures=2
+[16:27:26] [main/INFO]: [TerraStruct] PLACING chunk [0,0] structures=2
+[16:27:26] [main/INFO]: OsmStructureIndex init (disk=true, endpoints=3, threads=4)
+[16:27:26] [main/INFO]: [TerraStruct] PLACING chunk [0,0] structures=2
+[16:27:26] [main/INFO]: WikiDataLookup init
+[16:27:26] [main/INFO]: AsyncStructureManager initialized (2 retry threads)
+[16:27:26] [main/INFO]: [TerraStruct] PLACING chunk [0,0] structures=1
+[16:27:26] [main/INFO]: [TerraStruct] PLACING chunk [0,0] structures=1
+[16:27:26] [main/INFO]: [TerraStruct] PLACING chunk [0,0] structures=2
+[16:27:26] [main/INFO]: [TerraStruct] PLACING chunk [0,0] structures=2
+[16:27:26] [main/INFO]: [TerraStruct] PLACING chunk [0,0] structures=1
+[16:27:26] [main/INFO]: [TerraStruct] PLACING chunk [0,0] structures=2
+[16:27:26] [main/INFO]: [TerraStruct] PLACING chunk [0,0] structures=1

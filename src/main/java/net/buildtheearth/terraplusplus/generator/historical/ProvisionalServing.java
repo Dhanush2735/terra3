@@ -158,6 +158,9 @@ public final class ProvisionalServing {
                 try {
                     if (level != null
                             && level.hasChunk(cx, cz)) {
+                        net.buildtheearth.terraplusplus
+                            .generator.osm.OsmBlockAttributionIndex
+                            .clearProvisionalBlocksInChunk(level, cx, cz);
                         PersistentChunkRefreshIndex
                             .invalidateChunk(level, cx, cz);
                         net.buildtheearth.terraplusplus

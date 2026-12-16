@@ -4,8 +4,8 @@ import java.io.InputStream;
 import java.util.zip.GZIPInputStream;
 
 /** Version 1 regional rock profiles. Surface lithology is mapped; layer depths are estimates. */
-final class UndergroundGeology {
-    static final int UNKNOWN = 0, MAMMOTH = 17;
+public final class UndergroundGeology {
+    public static final int UNKNOWN = 0, MAMMOTH = 17;
     private static final int COLS = 720, ROWS = 360;
     private static final byte[] GRID = load();
 
@@ -33,7 +33,7 @@ final class UndergroundGeology {
         }
     }
 
-    static int mappedClass(double lat, double lon) {
+    public static int mappedClass(double lat, double lon) {
         if (GRID == null || !Double.isFinite(lat) || !Double.isFinite(lon)
                 || lat < -90 || lat > 90 || lon < -180 || lon > 180) return UNKNOWN;
         int row = ROWS - 1 - Math.min(ROWS - 1, (int)Math.floor((lat + 90) * 2));

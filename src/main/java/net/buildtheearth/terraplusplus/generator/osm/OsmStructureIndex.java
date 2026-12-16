@@ -94,7 +94,26 @@ public class OsmStructureIndex {
         APRON,     // aeroway=apron (area)
         POOL,      // leisure=swimming_pool (area)
         BIOME_AREA, // mapped beach/wetland/mangrove/glacier
-        PLATFORM   // railway=platform (area or line)
+        PLATFORM,  // railway=platform (area or line)
+        NODE_FEATURE  // OSM point nodes mapped via OsmBlockMappingRegistry (bench, signals, buffer_stop, etc.)
+    }
+
+    /**
+     * Architectural 3D cross-section shapes for underground tunnels, subways,
+     * portals, and covered surface passages.
+     */
+    public enum TunnelShape {
+        NONE,
+        ARCHED_ROAD,       // Horseshoe vaulted highway / mountain road bore
+        BOX_UNDERPASS,     // Cut-and-cover rectangular concrete box underpass
+        UNDERWATER_TUBE,   // Reinforced tiled sub-river / sub-sea tunnel
+        SUBWAY_TUBE,       // Circular/octagonal TBM metro tube with track trough
+        RAIL_HORSESHOE,    // Stone-brick / brick vaulted mainline railway tunnel
+        PEDESTRIAN_SUBWAY, // Bright tiled pedestrian / cycleway concourse
+        SUBWAY_STAIRS,     // Sloped underground entrance staircase (street <-> concourse)
+        CANAL_TUNNEL,      // Brick-vaulted navigable boat canal tunnel (water + towpath + air)
+        AVALANCHE_GALLERY, // Mountain rock-shed (upslope wall + roof + open valley colonnade)
+        BUILDING_PASSAGE   // Ground-level vaulted archway carved through a building
     }
 
     public enum BridgeStructure {
@@ -181,9 +200,16 @@ public class OsmStructureIndex {
 
     public static class OsmNode {
         public final double lat, lon;
+        public final long nodeId;
+
         public OsmNode(double lat, double lon) {
+            this(lat, lon, 0L);
+        }
+
+        public OsmNode(double lat, double lon, long nodeId) {
             this.lat = lat;
             this.lon = lon;
+            this.nodeId = nodeId;
         }
     }
 
@@ -201,18 +227,41 @@ public class OsmStructureIndex {
         public final OsmNode[]       nodes;
         /** Courtyard/island rings for area relations; empty for simple ways. */
         public OsmNode[][]           innerRings = new OsmNode[0][];
+        /** OSM element type ("node", "way", "relation", or "ml") & raw key=value tags. */
+        public String                osmElementType = "way";
+        public Map<String, String>   rawTags = java.util.Collections.emptyMap();
+        /** Mapped entrance=* / door=* nodes attached to this building ring. */
+        public OsmNode[]             entranceNodes = new OsmNode[0];
         /**
          * Explicit width=* tag in metres, 0 when untagged. Set
          * post-construction (like innerRings) so the many existing
          * constructor call sites stay untouched.
          */
         public double                explicitWidth = 0;
+        /**
+         * Key:layer vertical-context flags (set post-construction so existing
+         * constructor signatures remain unchanged):
+         *  - underground: physical subterranean object (location=underground or buried tunnel),
+         *    never set from a bare negative layer=* alone.
+         *  - buildingPassage: ground-level archway/covered passage (tunnel=building_passage / covered=yes).
+         *  - hasValidLayerContext: way carries a physical vertical tag (bridge/tunnel/covered/steps/location).
+         */
+        public boolean               underground = false;
+        public boolean               buildingPassage = false;
+        public boolean               hasValidLayerContext = false;
+        public boolean               indoorUpperLevel = false;
+        public TunnelShape           tunnelShape = TunnelShape.NONE;
+        public String                levelTag = null;
+        public String                inclineTag = null;
+        public boolean               escalator = false;
+        public int                   handrailMode = 0;
         public final boolean         isArea, isOneWay,
                                      isPart, tunnel,
                                      isRailBridge;
         public final long            osmId, parentOsmId;
-        public final int             levels, lanes,
-                                     layer;
+        public final int             levels, lanes;
+        /** Vertical layer. */
+        public int                   layer;
         public final double          height, minHeight,
                                      roofHeight,
                                      roofDirection;
@@ -522,7 +571,7 @@ public class OsmStructureIndex {
                 return t;
             });
 
-        Path dir = net.buildtheearth.terraplusplus.util.TerraCachePaths.dir("osm_structures_v5"); // v5: include mapped biome areas
+        Path dir = net.buildtheearth.terraplusplus.util.TerraCachePaths.dir("osm_structures_v6"); // v6: site-relation filter, S3DB inheritance, Carto areas/symbols/zones
         boolean ok = false;
         try {
             Files.createDirectories(dir);
@@ -781,20 +830,42 @@ public class OsmStructureIndex {
         }
     }
 
+    /**
+     * Ensures a tile is actually resident in {@code memCache}, hydrating it from the
+     * disk cache when possible. Endpoint-planning callers immediately follow this with
+     * a cache-only {@link #getStructuresForChunk} query, so file existence alone is
+     * not enough to report the tile as loaded.
+     */
+    private StructureTile getCachedOrLoadDisk(long key) {
+        StructureTile cached = memCache.get(key);
+        if (cached != null && cached.valid) return cached;
+        if (!diskOk) return cached;
+
+        StructureTile disk = loadDisk(key);
+        if (disk == null || !disk.valid) return cached;
+        while (true) {
+            cached = memCache.get(key);
+            if (cached != null && cached.valid) return cached;
+            if (cached == null) {
+                if (memCache.putIfAbsent(key, disk) == null) return disk;
+            } else if (memCache.replace(key, cached, disk)) {
+                return disk;
+            }
+        }
+    }
+
+    /**
+     * Returns true only when every tile has usable structure data resident in memory.
+     * A disk-cache file is loaded into memory before success is reported, and failed
+     * placeholder tiles are not considered ready.
+     */
     public boolean areTilesLoaded(
             double minLat, double maxLat,
             double minLon, double maxLon) {
         for (long key : getTileKeysForArea(
                 minLat, maxLat, minLon, maxLon)) {
-            if (!memCache.containsKey(key)) {
-                if (diskOk) {
-                    if (!Files.exists(
-                            diskDir.resolve(
-                                Long.toHexString(key)
-                                + ".json")))
-                        return false;
-                } else return false;
-            }
+            StructureTile tile = getCachedOrLoadDisk(key);
+            if (tile == null || !tile.valid) return false;
         }
         return true;
     }
@@ -1025,7 +1096,8 @@ public class OsmStructureIndex {
                  TREE, RUNWAY,
                  APRON, BIOME_AREA -> config.landuse;
             case STREET_LAMP,
-                 PYLON          -> config.streetLights;
+                 PYLON,
+                 NODE_FEATURE   -> config.streetLights;
         };
     }
 
@@ -1070,69 +1142,84 @@ public class OsmStructureIndex {
             + "relation[\"bridge\"](" + bbox + ");"
             + "way[\"barrier\"~\"^(wall|fence|hedge"
             + "|retaining_wall|city_wall|guard_rail"
-            + "|handrail)$\"](" + bbox + ");"
+            + "|jersey_barrier|handrail)$\"](" + bbox + ");"
             + "way[\"landuse\"~\"^(farmland|forest"
             + "|meadow|grass|orchard|vineyard"
             + "|parking|allotments|cemetery|quarry"
             + "|recreation_ground|village_green"
-            + "|plant_nursery|flowerbed"
-            + "|farmyard)$\"](" + bbox + ");"
+            + "|plant_nursery|flowerbed|farmyard"
+            + "|industrial|commercial|retail)$\"](" + bbox + ");"
             + "relation[\"landuse\"~\"^(farmland"
             + "|forest|meadow|grass|orchard"
             + "|vineyard|allotments|cemetery"
-            + "|recreation_ground"
-            + "|village_green)$\"](" + bbox + ");"
+            + "|recreation_ground|village_green"
+            + "|industrial|commercial|retail)$\"](" + bbox + ");"
             + "way[\"leisure\"~\"^(park|garden"
             + "|playground|pitch|golf_course"
             + "|recreation_ground|dog_park"
-            + "|swimming_pool|track"
-            + "|nature_reserve)$\"](" + bbox + ");"
+            + "|swimming_pool|ice_rink|track)$\"](" + bbox + ");"
             + "relation[\"leisure\"~\"^(park|garden"
-            + "|golf_course|nature_reserve"
-            + "|recreation_ground)$\"](" + bbox + ");"
+            + "|golf_course|recreation_ground)$\"](" + bbox + ");"
+            + "way[\"golf\"~\"^(bunker|green|fairway|tee)$\"](" + bbox + ");"
             + "way[\"natural\"~\"^(wood|scrub|heath"
             + "|grassland|beach|sand|bare_rock"
-            + "|scree|shingle|tree_row|wetland|glacier|mangrove)$\"]"
+            + "|scree|shingle|mud|cliff|tree_row|wetland|glacier|mangrove)$\"]"
             + "(" + bbox + ");"
             + "relation[\"natural\"~\"^(wood|scrub"
             + "|heath|grassland|beach"
-            + "|sand|wetland|glacier|mangrove)$\"](" + bbox + ");"
+            + "|sand|mud|wetland|glacier|mangrove)$\"](" + bbox + ");"
             + "way[\"amenity\"~\"^(parking"
-            + "|marketplace|grave_yard)$\"]"
+            + "|marketplace|grave_yard|fountain"
+            + "|school|university|college|hospital)$\"]"
             + "(" + bbox + ");"
             + "way[\"man_made\"~\"^(pier|breakwater"
-            + "|groyne|embankment|dyke|tower"
-            + "|storage_tank|silo|water_tower"
-            + "|chimney|lighthouse)$\"]"
+            + "|groyne|embankment|dyke|pipeline|tower"
+            + "|storage_tank|silo|water_tower|cooling_tower"
+            + "|chimney|lighthouse|windmill|obelisk|crane|cross)$\"]"
             + "(" + bbox + ");"
             + "node[\"man_made\"~\"^(tower|chimney"
-            + "|water_tower|lighthouse|mast"
-            + "|flagpole"
+            + "|water_tower|cooling_tower|lighthouse|mast"
+            + "|flagpole|windmill|obelisk|crane|cross"
             + "|communications_tower)$\"]"
             + "(" + bbox + ");"
             + "way[\"aeroway\"~\"^(runway|taxiway"
             + "|apron|helipad)$\"](" + bbox + ");"
-            + "node[\"power\"~\"^(tower|pole)$\"]"
+            + "node[\"power\"~\"^(tower|pole|generator)$\"]"
             + "(" + bbox + ");"
             + "way[\"waterway\"~\"^(dam"
             + "|weir)$\"](" + bbox + ");"
-            + "node[\"highway\"=\"street_lamp\"]"
+            + "node[\"highway\"~\"^(street_lamp|traffic_signals|bus_stop)$\"]"
+            + "(" + bbox + ");"
+            + "node[\"amenity\"~\"^(bench|waste_basket"
+            + "|recycling|fountain|drinking_water|post_box"
+            + "|bicycle_parking|charging_station|shelter)$\"]"
+            + "(" + bbox + ");"
+            + "node[\"leisure\"=\"picnic_table\"](" + bbox + ");"
+            + "node[\"barrier\"~\"^(bollard|cycle_barrier|gate|lift_gate)$\"]"
+            + "(" + bbox + ");"
+            + "node[\"railway\"~\"^(subway_entrance"
+            + "|buffer_stop|switch)$\"]"
+            + "(" + bbox + ");"
+            + "node[\"entrance\"]"
             + "(" + bbox + ");"
             + "node[\"natural\"=\"tree\"]"
+            + "(" + bbox + ");"
+            + "node[\"tourism\"~\"^(artwork|hotel|hostel|museum|gallery)$\"]"
+            + "(" + bbox + ");"
+            + "way[\"historic\"~\"^(monument|memorial|city_gate|arch|castle|fort)$\"]"
             + "(" + bbox + ");"
             // CONTEXT POIs: point features that carry the IDENTITY of the
             // structure they stand inside (way 635428057 is an anonymous
             // building=transportation box; the railway=station node inside
-            // it holds the name, the network and the real type). These are
-            // not rendered directly — enrichFromContext() lets containing
-            // buildings inherit from them.
+            // it holds the name, the network and the real type).
             + "node[\"railway\"~\"^(station|halt)$\"]"
             + "(" + bbox + ");"
             + "node[\"public_transport\"=\"station\"]"
             + "(" + bbox + ");"
-            + "node[\"amenity\"=\"place_of_worship\"]"
+            + "node[\"amenity\"~\"^(place_of_worship|restaurant|cafe|fast_food|pub|bank|pharmacy|school|hospital)$\"]"
             + "(" + bbox + ");"
-            + "node[\"historic\"~\"^(monument|memorial"
+            + "node[\"shop\"](" + bbox + ");"
+            + "node[\"historic\"~\"^(monument|memorial|wayside_cross|city_gate"
             + "|castle|fort|ruins)$\"]"
             + "(" + bbox + ");"
             // BRIDGE OUTLINES: man_made=bridge areas are the
@@ -1298,9 +1385,27 @@ public class OsmStructureIndex {
 
             List<ContextPoi> batchPois = new ArrayList<>();
             List<BridgeOutline> batchOutlines = new ArrayList<>();
+            List<ZoneOutline> batchZones = new ArrayList<>();
+            List<OsmNode> batchEntrances = new ArrayList<>();
             if (elements != null) {
                 for (JsonElement el : elements) {
                     JsonObject obj = el.getAsJsonObject();
+                    OsmNode entNode = entranceNodeOf(obj);
+                    if (entNode != null) {
+                        batchEntrances.add(entNode);
+                        int ea = (int) Math.floor(entNode.lat / TILE_DEG);
+                        int eo = (int) Math.floor(entNode.lon / TILE_DEG);
+                        for (int ta = Math.max(ea - 1, tLatMin); ta <= Math.min(ea + 1, tLatMax); ta++) {
+                            for (int to = Math.max(eo - 1, tLonMin); to <= Math.min(eo + 1, tLonMax); to++) {
+                                int slot = (ta - tLatMin) * tilesLon + (to - tLonMin);
+                                if (perTileJson[slot] == null) {
+                                    perTile[slot] = new ArrayList<>();
+                                    perTileJson[slot] = new ArrayList<>();
+                                }
+                                perTileJson[slot].add(el);
+                            }
+                        }
+                    }
                     ContextPoi poi = contextPoiOf(obj);
                     if (poi != null) {
                         batchPois.add(poi);
@@ -1330,6 +1435,24 @@ public class OsmStructureIndex {
                                 }
                                 perTileJson[slot].add(el);
                             }
+                    }
+                    ZoneOutline zo = zoneOutlineOf(obj);
+                    if (zo != null) {
+                        batchZones.add(zo);
+                        int aLoZ = (int) Math.floor(zo.minLat / TILE_DEG);
+                        int aHiZ = (int) Math.floor(zo.maxLat / TILE_DEG);
+                        int oLoZ = (int) Math.floor(zo.minLon / TILE_DEG);
+                        int oHiZ = (int) Math.floor(zo.maxLon / TILE_DEG);
+                        for (int ta = Math.max(aLoZ, tLatMin); ta <= Math.min(aHiZ, tLatMax); ta++) {
+                            for (int to = Math.max(oLoZ, tLonMin); to <= Math.min(oHiZ, tLonMax); to++) {
+                                int slot = (ta - tLatMin) * tilesLon + (to - tLonMin);
+                                if (perTileJson[slot] == null) {
+                                    perTile[slot] = new ArrayList<>();
+                                    perTileJson[slot] = new ArrayList<>();
+                                }
+                                perTileJson[slot].add(el);
+                            }
+                        }
                     }
                     BridgeOutline bo = bridgeOutlineOf(obj);
                     if (bo != null) {
@@ -1412,8 +1535,14 @@ public class OsmStructureIndex {
                             || perTile[slot].isEmpty()) {
                         tile = StructureTile.EMPTY;
                     } else {
+                        attachEntrancesToBuildings(
+                            perTile[slot], batchEntrances);
+                        enrichFromZones(
+                            perTile[slot], batchZones);
                         enrichFromContext(
                             perTile[slot], batchPois);
+                        enrichPartsFromParents(
+                            perTile[slot]);
                         enrichBridgesFromOutlines(
                             perTile[slot], batchOutlines);
                         tile = new StructureTile(
@@ -1532,6 +1661,11 @@ public class OsmStructureIndex {
                 memCache.put(key, st);
                 pending.remove(key);
                 evictIfNeeded();
+                net.buildtheearth.terraplusplus.generator
+                    .historical.ProvisionalServing
+                    .notifyTileArrived(
+                        minLat + TILE_DEG / 2,
+                        minLon + TILE_DEG / 2);
                 if (diskOk) saveDisk(key, apiJson);
                 LOGGER.info(
                     "[TerraStruct] OSM FETCHED "
@@ -1651,6 +1785,11 @@ public class OsmStructureIndex {
                     memCache.put(key, st);
                     pending.remove(key);
                     evictIfNeeded();
+                    net.buildtheearth.terraplusplus.generator
+                        .historical.ProvisionalServing
+                        .notifyTileArrived(
+                            minLat + TILE_DEG / 2,
+                            minLon + TILE_DEG / 2);
                     if (diskOk)
                         saveDisk(key, json);
                     LOGGER.info(
@@ -1919,6 +2058,50 @@ public class OsmStructureIndex {
 
     // ── PARSING ───────────────────────────────────────────────
 
+    public StructureTile parseOsmJson(String json) {
+        return parseResponse(json);
+    }
+
+    private OsmNode entranceNodeOf(JsonObject obj) {
+        if (!"node".equals(obj.has("type") ? obj.get("type").getAsString() : "")) return null;
+        if (!obj.has("lat") || !obj.has("lon")) return null;
+        JsonObject tags = obj.has("tags") ? obj.getAsJsonObject("tags") : null;
+        if (tags == null) return null;
+        String ent = getTag(tags, "entrance");
+        String door = getTag(tags, "door");
+        if ((ent == null || "no".equalsIgnoreCase(ent))
+                && (door == null || "no".equalsIgnoreCase(door))) {
+            return null;
+        }
+        long id = obj.has("id") ? obj.get("id").getAsLong() : 0L;
+        return new OsmNode(obj.get("lat").getAsDouble(), obj.get("lon").getAsDouble(), id);
+    }
+
+    private static void attachEntrancesToBuildings(
+            List<OsmStructure> structures, List<OsmNode> entrances) {
+        if (entrances.isEmpty()) return;
+        for (OsmStructure s : structures) {
+            if ((s.type != StructureType.BUILDING && s.type != StructureType.BUILDING_PART)
+                    || s.nodes == null || s.nodes.length < 3) {
+                continue;
+            }
+            List<OsmNode> matched = null;
+            for (OsmNode e : entrances) {
+                if (e.lat < s.minLat - 0.00004 || e.lat > s.maxLat + 0.00004
+                        || e.lon < s.minLon - 0.00005 || e.lon > s.maxLon + 0.00005) {
+                    continue;
+                }
+                if (s.distanceToLine(e.lat, e.lon) <= 2.5 || s.containsPoint(e.lat, e.lon)) {
+                    if (matched == null) matched = new ArrayList<>(2);
+                    matched.add(e);
+                }
+            }
+            if (matched != null && !matched.isEmpty()) {
+                s.entranceNodes = matched.toArray(new OsmNode[0]);
+            }
+        }
+    }
+
     private StructureTile parseResponse(String json) {
         try {
             JsonObject root =
@@ -1932,11 +2115,17 @@ public class OsmStructureIndex {
             List<OsmStructure> structures =
                 new ArrayList<>();
             List<ContextPoi> pois = new ArrayList<>();
+            List<ZoneOutline> zones = new ArrayList<>();
             List<BridgeOutline> outlines = new ArrayList<>();
+            List<OsmNode> entrances = new ArrayList<>();
             for (JsonElement el : elements) {
                 JsonObject obj = el.getAsJsonObject();
                 ContextPoi poi = contextPoiOf(obj);
                 if (poi != null) pois.add(poi);
+                ZoneOutline zo = zoneOutlineOf(obj);
+                if (zo != null) zones.add(zo);
+                OsmNode entNode = entranceNodeOf(obj);
+                if (entNode != null) entrances.add(entNode);
                 BridgeOutline bo = bridgeOutlineOf(obj);
                 if (bo != null) outlines.add(bo);
                 OsmStructure s = parseElement(obj);
@@ -1945,12 +2134,15 @@ public class OsmStructureIndex {
                 if (parts.isEmpty()) structures.add(s);
                 else structures.addAll(parts);
             }
+            attachEntrancesToBuildings(structures, entrances);
+            enrichFromZones(structures, zones);
             int enriched = enrichFromContext(structures, pois);
             if (enriched > 0)
                 LOGGER.info("CONTEXT ENRICH: {} buildings "
                     + "inherited identity from {} contained "
-                    + "POIs (station/worship/historic)",
+                    + "POIs",
                     enriched, pois.size());
+            enrichPartsFromParents(structures);
             int bEnriched = enrichBridgesFromOutlines(
                 structures, outlines);
             if (bEnriched > 0)
@@ -1994,12 +2186,10 @@ public class OsmStructureIndex {
         }
         if (rings.size() <= 1) return List.of();
         List<OsmStructure> parts = new ArrayList<>(rings.size());
-        int part = 0;
         for (List<OsmNode> ring : rings) {
             if (ring.size() < 3) continue;
             OsmNode[] outer = ring.toArray(new OsmNode[0]);
-            OsmStructure partStructure = copyWithNodes(base, outer,
-                    part++ == 0 ? base.osmId : 0L);
+            OsmStructure partStructure = copyWithNodes(base, outer, base.osmId);
             // Keep only courtyard rings enclosed by this particular outer
             // part. A relation with separate wings must not apply one wing's
             // courtyard to every other wing.
@@ -2018,14 +2208,212 @@ public class OsmStructureIndex {
             List<OsmNode> segment) {
         for (List<OsmNode> ring : rings) {
             if (sameNode(ring.get(ring.size() - 1), segment.get(0))) {
-                ring.addAll(segment.subList(1, segment.size())); return;
+                ring.addAll(segment.subList(1, segment.size()));
+                mergeConnectedChains(rings);
+                return;
             }
             if (sameNode(ring.get(ring.size() - 1), segment.get(segment.size() - 1))) {
                 java.util.Collections.reverse(segment);
-                ring.addAll(segment.subList(1, segment.size())); return;
+                ring.addAll(segment.subList(1, segment.size()));
+                mergeConnectedChains(rings);
+                return;
+            }
+            if (sameNode(ring.get(0), segment.get(segment.size() - 1))) {
+                ring.addAll(0, segment.subList(0, segment.size() - 1));
+                mergeConnectedChains(rings);
+                return;
+            }
+            if (sameNode(ring.get(0), segment.get(0))) {
+                java.util.Collections.reverse(segment);
+                ring.addAll(0, segment.subList(0, segment.size() - 1));
+                mergeConnectedChains(rings);
+                return;
             }
         }
         rings.add(new ArrayList<>(segment));
+    }
+
+    private static void mergeConnectedChains(List<List<OsmNode>> rings) {
+        boolean merged = true;
+        while (merged && rings.size() > 1) {
+            merged = false;
+            outer:
+            for (int i = 0; i < rings.size(); i++) {
+                List<OsmNode> a = rings.get(i);
+                if (a.size() >= 4 && sameNode(a.get(0), a.get(a.size() - 1))) continue;
+                for (int j = i + 1; j < rings.size(); j++) {
+                    List<OsmNode> b = rings.get(j);
+                    if (b.size() >= 4 && sameNode(b.get(0), b.get(b.size() - 1))) continue;
+                    if (sameNode(a.get(a.size() - 1), b.get(0))) {
+                        a.addAll(b.subList(1, b.size()));
+                        rings.remove(j);
+                        merged = true;
+                        break outer;
+                    }
+                    if (sameNode(a.get(a.size() - 1), b.get(b.size() - 1))) {
+                        java.util.Collections.reverse(b);
+                        a.addAll(b.subList(1, b.size()));
+                        rings.remove(j);
+                        merged = true;
+                        break outer;
+                    }
+                    if (sameNode(a.get(0), b.get(b.size() - 1))) {
+                        a.addAll(0, b.subList(0, b.size() - 1));
+                        rings.remove(j);
+                        merged = true;
+                        break outer;
+                    }
+                    if (sameNode(a.get(0), b.get(0))) {
+                        java.util.Collections.reverse(b);
+                        a.addAll(0, b.subList(0, b.size() - 1));
+                        rings.remove(j);
+                        merged = true;
+                        break outer;
+                    }
+                }
+            }
+        }
+    }
+
+    private static List<List<OsmNode>> extractJoinedRelationRings(JsonObject relation, boolean innerRole) {
+        List<List<OsmNode>> rings = new ArrayList<>();
+        if (relation == null || !relation.has("members")) return rings;
+        for (JsonElement memberEl : relation.getAsJsonArray("members")) {
+            JsonObject mObj = memberEl.getAsJsonObject();
+            String role = mObj.has("role") ? mObj.get("role").getAsString() : "";
+            boolean match = innerRole ? "inner".equals(role) : ("outer".equals(role) || role.isEmpty());
+            if (!match || !mObj.has("geometry")) continue;
+            List<OsmNode> segment = new ArrayList<>();
+            for (JsonElement pointEl : mObj.getAsJsonArray("geometry")) {
+                JsonObject point = pointEl.getAsJsonObject();
+                if (point.has("lat") && point.has("lon")) {
+                    segment.add(new OsmNode(point.get("lat").getAsDouble(), point.get("lon").getAsDouble()));
+                }
+            }
+            if (segment.size() >= 2) {
+                appendRingSegment(rings, segment);
+            }
+        }
+        return rings;
+    }
+
+    /**
+     * Parses an OSM dimensional height/width string into metres, accurately handling:
+     * <ul>
+     *   <li>Imperial feet &amp; inches ({@code "25'9\""}, {@code "35'"}, {@code "35 ft"}, {@code "35 feet"})</li>
+     *   <li>Metric suffixes ({@code "12.5 m"}, {@code "450 cm"}, {@code "4500 mm"})</li>
+     *   <li>European decimal commas ({@code "12,5"})</li>
+     *   <li>Semicolon lists &amp; hyphenated ranges ({@code "12;15"} or {@code "10-12"} &rarr; never concatenated to {@code 1012}!)</li>
+     * </ul>
+     */
+    public static double parseDimensionMeters(String raw) {
+        if (raw == null) return 0.0;
+        String s = raw.trim().toLowerCase(java.util.Locale.ROOT);
+        if (s.isEmpty()) return 0.0;
+        int semi = s.indexOf(';');
+        if (semi > 0) s = s.substring(0, semi).trim();
+
+        // Feet + optional inches: e.g. 25'9", 25' 9.5", 35'
+        int apos = s.indexOf('\'');
+        if (apos > 0) {
+            try {
+                String ftPart = s.substring(0, apos).trim().replace(',', '.');
+                double ft = Double.parseDouble(ftPart.replaceAll("[^0-9.+\\-]", ""));
+                double in = 0.0;
+                String rest = s.substring(apos + 1).replace("\"", "").replace("in", "").trim().replace(',', '.');
+                if (!rest.isEmpty()) {
+                    String cleanIn = rest.replaceAll("[^0-9.]", "");
+                    if (!cleanIn.isEmpty()) {
+                        in = Double.parseDouble(cleanIn);
+                    }
+                }
+                return Math.max(0.0, ft * 0.3048 + in * 0.0254);
+            } catch (NumberFormatException ignored) {
+                return 0.0;
+            }
+        }
+
+        double unitScale = 1.0;
+        if (s.contains("ft") || s.contains("feet") || s.contains("foot")) {
+            unitScale = 0.3048;
+        } else if (s.endsWith("cm") || s.contains(" cm")) {
+            unitScale = 0.01;
+        } else if (s.endsWith("mm") || s.contains(" mm")) {
+            unitScale = 0.001;
+        } else if (s.endsWith("\"") || s.endsWith("in") || s.contains(" inch")) {
+            unitScale = 0.0254;
+        }
+
+        s = s.replace(',', '.');
+        // Extract first numeric token (or upper bound of a positive A-B range like "10-12")
+        java.util.regex.Matcher m = java.util.regex.Pattern.compile("([0-9]+(?:\\.[0-9]+)?)\\s*(?:-\\s*([0-9]+(?:\\.[0-9]+)?))?").matcher(s);
+        if (m.find()) {
+            try {
+                double v1 = Double.parseDouble(m.group(1));
+                if (m.group(2) != null && !s.startsWith("-")) {
+                    double v2 = Double.parseDouble(m.group(2));
+                    if (v2 >= v1 && v2 <= v1 * 3.0) {
+                        return v2 * unitScale;
+                    }
+                }
+                return v1 * unitScale;
+            } catch (NumberFormatException ignored) {}
+        }
+        return 0.0;
+    }
+
+    /**
+     * Guards against unlabeled-feet municipal imports (e.g. San Francisco residential footprints
+     * with {@code height=35} or {@code height=55} on 2–3 storey homes) while preserving genuine
+     * tall towers, churches, industrial halls, and skyscrapers.
+     */
+    public static double normalizeBuildingHeightMeters(
+            double heightM,
+            int explicitLevels,
+            double roofHeightM,
+            String subType,
+            String roofShape,
+            String rawHeightStr) {
+        if (heightM <= 0.0) return 0.0;
+        if (rawHeightStr != null) {
+            String low = rawHeightStr.toLowerCase(java.util.Locale.ROOT);
+            // If explicit metric unit was written ("35 m"), trust it unconditionally.
+            if (low.contains("m") && !low.contains("ft") && !low.contains("'")) {
+                return heightM;
+            }
+            if (low.contains("'") || low.contains("ft") || low.contains("feet")) {
+                return heightM; // Already converted by parseDimensionMeters
+            }
+        }
+        String rs = roofShape != null ? roofShape.toLowerCase(java.util.Locale.ROOT) : "";
+        if ("spire".equals(rs) || "dome".equals(rs) || "onion".equals(rs) || "pyramidal".equals(rs)) {
+            return heightM;
+        }
+        String st = subType != null ? subType.toLowerCase(java.util.Locale.ROOT) : "";
+        boolean monumentalOrTallUse = "church".equals(st) || "cathedral".equals(st) || "chapel".equals(st)
+            || "mosque".equals(st) || "temple".equals(st) || "synagogue".equals(st)
+            || "train_station".equals(st) || "transportation".equals(st) || "hangar".equals(st)
+            || "warehouse".equals(st) || "industrial".equals(st) || "stadium".equals(st)
+            || "tower".equals(st) || "bunker".equals(st);
+        if (monumentalOrTallUse) return heightM;
+
+        // 1. Explicit building:levels present, e.g. levels=2 with height=28 (28 ft = 8.5 m)
+        if (explicitLevels > 0 && explicitLevels <= 6) {
+            double maxPlausibleM = explicitLevels * 5.0 + roofHeightM + 5.0;
+            double asFeetM = heightM * 0.3048;
+            if (heightM > maxPlausibleM
+                    && asFeetM >= explicitLevels * 2.3
+                    && asFeetM <= explicitLevels * 4.5 + roofHeightM + 3.5) {
+                return asFeetM;
+            }
+        }
+        // 2. Explicit single-storey accessory/bungalow subtypes where >=19m is unmistakably feet
+        boolean singleStoreyType = "bungalow".equals(st) || "garage".equals(st)
+            || "garages".equals(st) || "shed".equals(st) || "cabin".equals(st) || "hut".equals(st);
+        if (explicitLevels == 0 && singleStoreyType && heightM >= 19.0 && heightM <= 45.0) {
+            return heightM * 0.3048;
+        }
+        return heightM;
     }
 
     private static List<OsmNode> joinLinearRelationMembers(JsonObject relation) {
@@ -2151,7 +2539,19 @@ public class OsmStructureIndex {
                 b.layer, b.tunnel, b.isRailBridge, b.bridgeStructure,
                 b.startYear, b.endYear);
         copy.innerRings = b.innerRings;
+        copy.osmElementType = b.osmElementType;
+        copy.rawTags = b.rawTags;
+        copy.entranceNodes = b.entranceNodes;
         copy.explicitWidth = b.explicitWidth;
+        copy.underground = b.underground;
+        copy.buildingPassage = b.buildingPassage;
+        copy.hasValidLayerContext = b.hasValidLayerContext;
+        copy.indoorUpperLevel = b.indoorUpperLevel;
+        copy.tunnelShape = b.tunnelShape;
+        copy.levelTag = b.levelTag;
+        copy.inclineTag = b.inclineTag;
+        copy.escalator = b.escalator;
+        copy.handrailMode = b.handrailMode;
         return copy;
     }
 
@@ -2195,14 +2595,16 @@ public class OsmStructureIndex {
         final String name;
         final BridgeStructure structure;
         final int startYear;
+        final int layer;
         BridgeOutline(OsmNode[] ring, String name,
                 BridgeStructure structure, int startYear,
-                long osmId) {
+                int layer, long osmId) {
             this.osmId = osmId;
             this.ring = ring;
             this.name = name;
             this.structure = structure;
             this.startYear = startYear;
+            this.layer = layer;
             double mnLa = 90, mxLa = -90,
                    mnLo = 180, mxLo = -180;
             for (OsmNode n : ring) {
@@ -2265,16 +2667,19 @@ public class OsmStructureIndex {
             bs = BridgeStructure.fromStructureTag(structTag);
         long id = obj.has("id")
             ? obj.get("id").getAsLong() : 0;
+        int outlineLayer = OsmLayerRules.parseLayer(
+            getTag(tags, "layer"));
         return new BridgeOutline(
             ring.toArray(new OsmNode[0]),
             getTag(tags, "name"),
             bs,
             HistoricalDateParser.parse(
                 getTag(tags, "start_date")),
+            outlineLayer,
             id);
     }
 
-    /** Contained bridge ways inherit name/structure/date from a
+    /** Contained bridge ways inherit name/structure/date/layer from a
      *  man_made=bridge outline covering them. Midpoint decides
      *  containment (a carriageway may poke past the outline at
      *  the abutments). */
@@ -2304,10 +2709,13 @@ public class OsmStructureIndex {
                         && o.startYear
                         != HistoricalDateParser.UNKNOWN_YEAR
                     ? o.startYear : s.startYear;
+                int newLayer = s.layer == 0 && o.layer > 0
+                    ? o.layer : s.layer;
                 boolean changed =
                     !Objects.equals(newName, s.name)
                     || newBs != s.bridgeStructure
-                    || newStart != s.startYear;
+                    || newStart != s.startYear
+                    || newLayer != s.layer;
                 if (!changed) continue;
                 OsmStructure copy = new OsmStructure(
                     s.type, s.subType, newName, s.nodes,
@@ -2316,11 +2724,23 @@ public class OsmStructureIndex {
                     s.roofMaterial, s.surface, s.lanes,
                     s.isOneWay, s.minHeight, s.roofHeight,
                     s.roofDirection, s.colour, s.roofColour,
-                    s.isPart, s.parentOsmId, s.layer,
+                    s.isPart, s.parentOsmId, newLayer,
                     s.tunnel, s.isRailBridge,
                     newBs, newStart, s.endYear);
                 copy.innerRings = s.innerRings;
+                copy.osmElementType = s.osmElementType;
+                copy.rawTags = s.rawTags;
+                copy.entranceNodes = s.entranceNodes;
                 copy.explicitWidth = s.explicitWidth;
+                copy.underground = s.underground;
+                copy.buildingPassage = s.buildingPassage;
+                copy.hasValidLayerContext = s.hasValidLayerContext;
+                copy.indoorUpperLevel = s.indoorUpperLevel;
+                copy.tunnelShape = s.tunnelShape;
+                copy.levelTag = s.levelTag;
+                copy.inclineTag = s.inclineTag;
+                copy.escalator = s.escalator;
+                copy.handrailMode = s.handrailMode;
                 structures.set(i, copy);
                 enriched++;
                 if (newBs != null
@@ -2336,9 +2756,221 @@ public class OsmStructureIndex {
     }
 
     /** Building subtypes vague enough to be overridden by a
-     *  contained POI's more specific identity. */
+     *  contained POI or zone's more specific identity.
+     *  "transportation", "roof", and "public" carry real structural
+     *  semantics and must NEVER be hijacked into monuments/shops. */
     private static final Set<String> GENERIC_BUILDING_SUBTYPES =
-        Set.of("yes", "transportation", "public", "roof");
+        Set.of("yes");
+
+    /** Grouping/routing/administrative relation types that are NOT
+     *  physical 3D hulls (e.g. relation/7216547 type=site at King's Cross). */
+    private static final Set<String> NON_PHYSICAL_RELATION_TYPES =
+        Set.of("site", "route", "route_master", "superroute",
+            "public_transport", "network", "associatedStreet",
+            "street", "boundary", "enforcement", "restriction",
+            "waterway", "destination_sign", "connectivity",
+            "person", "defaults", "collection", "tmc");
+
+    private static final class ZoneOutline {
+        final OsmNode[] ring;
+        final String zoneSubType;
+        final double minLat, maxLat, minLon, maxLon;
+        ZoneOutline(OsmNode[] ring, String zoneSubType) {
+            this.ring = ring;
+            this.zoneSubType = zoneSubType;
+            double mnLa = Double.MAX_VALUE, mxLa = -Double.MAX_VALUE;
+            double mnLo = Double.MAX_VALUE, mxLo = -Double.MAX_VALUE;
+            for (OsmNode n : ring) {
+                if (n.lat < mnLa) mnLa = n.lat;
+                if (n.lat > mxLa) mxLa = n.lat;
+                if (n.lon < mnLo) mnLo = n.lon;
+                if (n.lon > mxLo) mxLo = n.lon;
+            }
+            this.minLat = mnLa; this.maxLat = mxLa;
+            this.minLon = mnLo; this.maxLon = mxLo;
+        }
+        boolean contains(double lat, double lon) {
+            if (lat < minLat || lat > maxLat || lon < minLon || lon > maxLon) return false;
+            return pointInRing(lat, lon, ring);
+        }
+    }
+
+    /** Extracts a zoning/institutional area polygon (0 ground blocks,
+     *  donates architectural subtype to untagged building=yes inside it). */
+    private ZoneOutline zoneOutlineOf(JsonObject obj) {
+        String objType = obj.has("type") ? obj.get("type").getAsString() : "";
+        if ("node".equals(objType)) return null;
+        JsonObject tags = obj.has("tags") ? obj.getAsJsonObject("tags") : null;
+        if (tags == null) return null;
+        String landuse = getTag(tags, "landuse");
+        String amenity = getTag(tags, "amenity");
+        String zSub = null;
+        if (landuse != null) {
+            zSub = switch (landuse) {
+                case "industrial" -> "industrial";
+                case "commercial" -> "commercial";
+                case "retail"     -> "retail";
+                default           -> null;
+            };
+        }
+        if (zSub == null && amenity != null) {
+            zSub = switch (amenity) {
+                case "school", "college", "university" -> "school";
+                case "hospital"                        -> "hospital";
+                default                                -> null;
+            };
+        }
+        if (zSub == null) return null;
+        List<OsmNode> ring = new ArrayList<>();
+        if (obj.has("geometry")) {
+            JsonArray geom = obj.getAsJsonArray("geometry");
+            for (int i = 0; i < geom.size(); i++) {
+                JsonObject g = geom.get(i).getAsJsonObject();
+                if (g.has("lat") && g.has("lon"))
+                    ring.add(new OsmNode(g.get("lat").getAsDouble(), g.get("lon").getAsDouble()));
+            }
+        } else if (obj.has("members")) {
+            for (JsonElement m : obj.getAsJsonArray("members")) {
+                JsonObject mObj = m.getAsJsonObject();
+                String role = mObj.has("role") ? mObj.get("role").getAsString() : "";
+                if (!("outer".equals(role) || role.isEmpty()) || !mObj.has("geometry")) continue;
+                for (JsonElement p : mObj.getAsJsonArray("geometry")) {
+                    JsonObject g = p.getAsJsonObject();
+                    if (g.has("lat") && g.has("lon"))
+                        ring.add(new OsmNode(g.get("lat").getAsDouble(), g.get("lon").getAsDouble()));
+                }
+            }
+        }
+        if (ring.size() < 3) return null;
+        return new ZoneOutline(ring.toArray(new OsmNode[0]), zSub);
+    }
+
+    private static int enrichFromZones(
+            List<OsmStructure> structures,
+            List<ZoneOutline> zones) {
+        if (zones.isEmpty()) return 0;
+        int enriched = 0;
+        for (int i = 0; i < structures.size(); i++) {
+            OsmStructure s = structures.get(i);
+            if (s.type != StructureType.BUILDING || !s.isArea || s.nodes.length < 3) continue;
+            if (s.subType != null && !GENERIC_BUILDING_SUBTYPES.contains(s.subType)) continue;
+            double cLat = (s.minLat + s.maxLat) * 0.5;
+            double cLon = (s.minLon + s.maxLon) * 0.5;
+            for (ZoneOutline z : zones) {
+                if (!z.contains(cLat, cLon)) continue;
+                OsmStructure copy = cloneWithOverrides(
+                    s, z.zoneSubType, s.name, s.material, s.colour,
+                    s.roofMaterial, s.roofColour, s.parentOsmId, s.startYear);
+                structures.set(i, copy);
+                enriched++;
+                break;
+            }
+        }
+        return enriched;
+    }
+
+    /** S3DB inheritance: untagged BUILDING_PART polygons enclosed by a
+     *  parent BUILDING inherit the parent's material, colour, roofMaterial,
+     *  roofColour, subType, name, startYear, and parentOsmId (fixes e.g.
+     *  Berlin Alte Nationalgalerie sandstone parts). */
+    private static int enrichPartsFromParents(List<OsmStructure> structures) {
+        List<OsmStructure> parents = new ArrayList<>();
+        for (OsmStructure s : structures) {
+            if (s.type == StructureType.BUILDING && s.isArea && s.nodes.length >= 3) {
+                parents.add(s);
+            }
+        }
+        if (parents.isEmpty()) return 0;
+        int inherited = 0;
+        for (int i = 0; i < structures.size(); i++) {
+            OsmStructure p = structures.get(i);
+            if (p.type != StructureType.BUILDING_PART || !p.isArea || p.nodes.length < 3) continue;
+            double cLat = 0, cLon = 0;
+            int count = 0;
+            for (OsmNode n : p.nodes) {
+                cLat += n.lat;
+                cLon += n.lon;
+                count++;
+            }
+            if (count == 0) continue;
+            cLat /= count;
+            cLon /= count;
+            OsmStructure bestParent = null;
+            double bestArea = Double.MAX_VALUE;
+            for (OsmStructure b : parents) {
+                if (cLat < b.minLat - 0.00005 || cLat > b.maxLat + 0.00005
+                        || cLon < b.minLon - 0.00005 || cLon > b.maxLon + 0.00005) {
+                    continue;
+                }
+                if (!b.containsPoint(cLat, cLon) && !b.containsPoint(p.nodes[0].lat, p.nodes[0].lon)) {
+                    continue;
+                }
+                double bboxArea = (b.maxLat - b.minLat) * (b.maxLon - b.minLon);
+                if (bboxArea < bestArea) {
+                    bestArea = bboxArea;
+                    bestParent = b;
+                }
+            }
+            if (bestParent == null) continue;
+            String newMat = (p.material == null || p.material.isBlank()) ? bestParent.material : p.material;
+            String newCol = (p.colour == null || p.colour.isBlank()) ? bestParent.colour : p.colour;
+            String newRoofMat = (p.roofMaterial == null || p.roofMaterial.isBlank()) ? bestParent.roofMaterial : p.roofMaterial;
+            String newRoofCol = (p.roofColour == null || p.roofColour.isBlank()) ? bestParent.roofColour : p.roofColour;
+            String newSub = (p.subType == null || "yes".equals(p.subType))
+                    && bestParent.subType != null && !"yes".equals(bestParent.subType)
+                ? bestParent.subType : p.subType;
+            String newName = (p.name == null || p.name.isBlank()) ? bestParent.name : p.name;
+            long newParentId = p.parentOsmId != 0 ? p.parentOsmId : bestParent.osmId;
+            int newStart = (p.startYear == HistoricalDateParser.UNKNOWN_YEAR)
+                ? bestParent.startYear : p.startYear;
+            if (Objects.equals(newMat, p.material)
+                    && Objects.equals(newCol, p.colour)
+                    && Objects.equals(newRoofMat, p.roofMaterial)
+                    && Objects.equals(newRoofCol, p.roofColour)
+                    && Objects.equals(newSub, p.subType)
+                    && Objects.equals(newName, p.name)
+                    && newParentId == p.parentOsmId
+                    && newStart == p.startYear) {
+                continue;
+            }
+            OsmStructure copy = cloneWithOverrides(
+                p, newSub, newName, newMat, newCol, newRoofMat, newRoofCol, newParentId, newStart);
+            structures.set(i, copy);
+            inherited++;
+        }
+        return inherited;
+    }
+
+    private static OsmStructure cloneWithOverrides(
+            OsmStructure s, String newSub, String newName,
+            String newMat, String newCol, String newRoofMat, String newRoofCol,
+            long newParentId, int newStart) {
+        OsmStructure copy = new OsmStructure(
+            s.type, newSub, newName, s.nodes,
+            s.isArea, s.osmId, newMat,
+            s.levels, s.height, s.roofShape,
+            newRoofMat, s.surface, s.lanes,
+            s.isOneWay, s.minHeight, s.roofHeight,
+            s.roofDirection, newCol, newRoofCol,
+            s.isPart, newParentId, s.layer,
+            s.tunnel, s.isRailBridge,
+            s.bridgeStructure, newStart, s.endYear);
+        copy.innerRings = s.innerRings;
+        copy.osmElementType = s.osmElementType;
+        copy.rawTags = s.rawTags;
+        copy.entranceNodes = s.entranceNodes;
+        copy.explicitWidth = s.explicitWidth;
+        copy.underground = s.underground;
+        copy.buildingPassage = s.buildingPassage;
+        copy.hasValidLayerContext = s.hasValidLayerContext;
+        copy.indoorUpperLevel = s.indoorUpperLevel;
+        copy.tunnelShape = s.tunnelShape;
+        copy.levelTag = s.levelTag;
+        copy.inclineTag = s.inclineTag;
+        copy.escalator = s.escalator;
+        copy.handrailMode = s.handrailMode;
+        return copy;
+    }
 
     /** bridge=* lifecycle values: the bridge does not physically
      *  exist right now (taginfo worldwide counts in comment at
@@ -2351,9 +2983,8 @@ public class OsmStructureIndex {
 
     /** Parses a context POI node, or null if this element is not
      *  one. These nodes never render directly (parseElement
-     *  returns null for them); they exist to donate identity.
-     *  Instance method: getTag() is an instance member, and this
-     *  is only called from parseResponse()/fetchBatch() anyway. */
+     *  returns null for them unless they are standalone landmarks);
+     *  they exist to donate identity. */
     private ContextPoi contextPoiOf(JsonObject obj) {
         if (!"node".equals(obj.has("type")
                 ? obj.get("type").getAsString() : ""))
@@ -2367,11 +2998,13 @@ public class OsmStructureIndex {
         String pt       = getTag(tags, "public_transport");
         String amenity  = getTag(tags, "amenity");
         String historic = getTag(tags, "historic");
+        String tourism  = getTag(tags, "tourism");
+        String shop     = getTag(tags, "shop");
 
         String sub = null;
         if ("station".equals(railway) || "halt".equals(railway)
                 || "station".equals(pt)) {
-            sub = "station";
+            sub = "train_station";
         } else if ("place_of_worship".equals(amenity)) {
             String rel = getTag(tags, "religion");
             sub = rel == null ? "church" : switch (rel) {
@@ -2383,12 +3016,33 @@ public class OsmStructureIndex {
                 default                    -> "temple";
             };
         } else if (historic != null) {
+            String memType = getTag(tags, "memorial");
+            if ("plaque".equals(memType) || "stolperstein".equals(memType)
+                    || "blue_plaque".equals(memType) || "bench".equals(memType)) {
+                return null;
+            }
             sub = switch (historic) {
                 case "monument", "memorial" -> "monument";
                 case "castle", "fort"       -> "castle";
                 case "ruins"                -> "monument";
                 default                     -> null;
             };
+        } else if (tourism != null) {
+            sub = switch (tourism) {
+                case "hotel", "hostel", "motel", "guest_house" -> "hotel";
+                case "museum", "gallery"                       -> "civic";
+                default                                        -> null;
+            };
+        } else if (amenity != null) {
+            sub = switch (amenity) {
+                case "school", "college", "university" -> "school";
+                case "hospital", "clinic"              -> "hospital";
+                case "restaurant", "cafe", "fast_food",
+                     "pub", "bar", "bank", "pharmacy"  -> "retail";
+                default                                -> null;
+            };
+        } else if (shop != null && !"no".equalsIgnoreCase(shop)) {
+            sub = "retail";
         }
         if (sub == null) return null;
 
@@ -2419,9 +3073,17 @@ public class OsmStructureIndex {
                 || GENERIC_BUILDING_SUBTYPES
                     .contains(s.subType);
             if (!nameless && !genericSub) continue;
+            double spanLatM = (s.maxLat - s.minLat) * 111320.0;
+            double spanLonM = (s.maxLon - s.minLon) * 111320.0
+                * Math.cos(Math.toRadians((s.minLat + s.maxLat) * 0.5));
             for (ContextPoi p : pois) {
                 if (!s.containsPoint(p.lat, p.lon)) continue;
-                String newName = (nameless && p.name != null)
+                // A small monument/memorial node inside a large building (>25m)
+                // is an indoor statue/memorial, NOT the identity of the whole building!
+                if ("monument".equals(p.subType) && (spanLatM > 25.0 || spanLonM > 25.0)) {
+                    continue;
+                }
+                String newName = (nameless && p.name != null && !"retail".equals(p.subType))
                     ? p.name : s.name;
                 String newSub = (genericSub
                         && p.subType != null)
@@ -2436,18 +3098,9 @@ public class OsmStructureIndex {
                     || !Objects.equals(newSub, s.subType)
                     || newStart != s.startYear;
                 if (!changed) continue;
-                OsmStructure copy = new OsmStructure(
-                    s.type, newSub, newName, s.nodes,
-                    s.isArea, s.osmId, s.material,
-                    s.levels, s.height, s.roofShape,
-                    s.roofMaterial, s.surface, s.lanes,
-                    s.isOneWay, s.minHeight, s.roofHeight,
-                    s.roofDirection, s.colour, s.roofColour,
-                    s.isPart, s.parentOsmId, s.layer,
-                    s.tunnel, s.isRailBridge,
-                    s.bridgeStructure, newStart, s.endYear);
-                copy.innerRings = s.innerRings;
-                copy.explicitWidth = s.explicitWidth;
+                OsmStructure copy = cloneWithOverrides(
+                    s, newSub, newName, s.material, s.colour,
+                    s.roofMaterial, s.roofColour, s.parentOsmId, newStart);
                 structures.set(i, copy);
                 enriched++;
                 break;
@@ -2462,6 +3115,12 @@ public class OsmStructureIndex {
         JsonObject tags = obj.has("tags")
             ? obj.getAsJsonObject("tags") : null;
         if (tags == null) return null;
+        if ("relation".equals(objType)) {
+            String relType = getTag(tags, "type");
+            if (relType != null && NON_PHYSICAL_RELATION_TYPES.contains(relType.trim())) {
+                return null;
+            }
+        }
         long osmId = obj.has("id")
             ? obj.get("id").getAsLong() : 0;
 
@@ -2481,15 +3140,30 @@ public class OsmStructureIndex {
                 tunnel = false;
         BridgeStructure bridgeStructure = null;
 
-        int layer = 0;
-        String layerStr = getTag(tags, "layer");
-        if (layerStr != null) try {
-            layer = Integer.parseInt(
-                layerStr.trim());
-        } catch (NumberFormatException ignored) {}
-
-        tunnel = "yes".equals(
-            getTag(tags, "tunnel"));
+        int layer = OsmLayerRules.parseLayer(
+            getTag(tags, "layer"));
+        String tunnelTag = getTag(tags, "tunnel");
+        String tunnelStructureTag =
+            getTag(tags, "tunnel:structure");
+        String coveredTag = getTag(tags, "covered");
+        String locationTag = getTag(tags, "location");
+        String indoorTag = getTag(tags, "indoor");
+        String levelTag = getTag(tags, "level");
+        String inclineTag = getTag(tags, "incline");
+        String conveyingTag = getTag(tags, "conveying");
+        String escalatorTag = getTag(tags, "escalator");
+        int handrailMode = OsmLayerRules.parseHandrailMode(
+            getTag(tags, "handrail"),
+            getTag(tags, "handrail:left"),
+            getTag(tags, "handrail:right"),
+            getTag(tags, "handrail:center"));
+        boolean isEscalator = OsmLayerRules.isEscalator(
+            conveyingTag, escalatorTag);
+        String cuttingTag = getTag(tags, "cutting");
+        String embankmentTag = getTag(tags, "embankment");
+        boolean surfacePassage =
+            OsmLayerRules.isSurfacePassage(
+                tunnelTag, coveredTag, locationTag);
         boolean isSubway =
             "subway".equals(
                 getTag(tags, "railway"))
@@ -2544,26 +3218,45 @@ public class OsmStructureIndex {
             String highway =
                 getTag(tags, "highway");
             if (highway != null) {
-                if ("street_lamp".equals(highway)) {
+                String hwLow = highway.trim().toLowerCase();
+                if ("proposed".equals(hwLow)
+                        || "planned".equals(hwLow)
+                        || "construction".equals(hwLow)
+                        || "razed".equals(hwLow)
+                        || "dismantled".equals(hwLow)
+                        || "no".equals(hwLow)
+                        || "elevator".equals(hwLow)) {
+                    // non-existent / vertical-shaft highway tag — do not render as road
+                } else if ("street_lamp".equals(hwLow)) {
                     type = StructureType.STREET_LAMP;
                     subType = "lamp";
+                } else if ("platform".equals(hwLow)) {
+                    type = StructureType.PLATFORM;
+                    subType = "platform";
+                    isArea = "yes".equals(getTag(tags, "area"));
                 } else if (
-                        "footway".equals(highway)
-                        || "path".equals(highway)
-                        || "pedestrian"
-                            .equals(highway)) {
+                        "footway".equals(hwLow)
+                        || "path".equals(hwLow)
+                        || "pedestrian".equals(hwLow)
+                        || "steps".equals(hwLow)
+                        || "corridor".equals(hwLow)
+                        || "bridleway".equals(hwLow)) {
                     type = StructureType.FOOTWAY;
-                    subType = highway;
-                } else if (
-                        "cycleway".equals(highway)) {
+                    subType = hwLow;
+                    if ("corridor".equals(hwLow) && !tunnel) {
+                        surfacePassage = true;
+                    }
+                } else if ("cycleway".equals(hwLow)) {
                     type = StructureType.CYCLEWAY;
-                    subType = highway;
+                    subType = hwLow;
                 } else {
                     type = StructureType.ROAD;
-                    subType = highway;
+                    subType = hwLow;
                 }
-                if (hasBridgeTag) {
+                if (type != null && hasBridgeTag) {
                     type = StructureType.BRIDGE;
+                    tunnel = false;
+                    surfacePassage = false;
                     bridgeStructure =
                         resolveBridgeType(
                             bridgeTagValue,
@@ -2575,27 +3268,33 @@ public class OsmStructureIndex {
         if (type == null) {
             String railway =
                 getTag(tags, "railway");
-            if ("platform".equals(railway)) {
+            String rwLow = railway != null
+                ? railway.trim().toLowerCase() : null;
+            if ("platform".equals(rwLow)) {
                 type = StructureType.PLATFORM;
-                subType = railway;
+                subType = rwLow;
                 isArea = "yes".equals(
                     getTag(tags, "area"))
                     || getTag(tags, "building") != null;
-            } else if (railway != null) {
+            } else if (rwLow != null
+                    && !"proposed".equals(rwLow)
+                    && !"planned".equals(rwLow)
+                    && !"construction".equals(rwLow)
+                    && !"razed".equals(rwLow)
+                    && !"dismantled".equals(rwLow)
+                    && !"abandoned".equals(rwLow)
+                    && !"no".equals(rwLow)) {
                 type = StructureType.RAILWAY;
-                subType = railway;
+                subType = rwLow;
                 if (hasBridgeTag) {
                     type = StructureType.BRIDGE;
                     isRailBridge = true;
+                    tunnel = false;
+                    surfacePassage = false;
                     bridgeStructure =
                         resolveBridgeType(
                             bridgeTagValue,
                             bridgeStructureTag);
-                }
-                if (isSubway
-                        && (tunnel || layer == 0)
-                        && !isRailBridge) {
-                    layer = -1; tunnel = true;
                 }
             }
         }
@@ -2607,14 +3306,18 @@ public class OsmStructureIndex {
                 bridgeTagValue, bridgeStructureTag);
         }
 
-        if (type == null) {
+        if (type == null && !"node".equals(objType)) {
             String barrier =
                 getTag(tags, "barrier");
             if (barrier != null)
                 switch (barrier) {
-                    case "wall"  -> {
+                    case "wall" -> {
                         type = StructureType.WALL;
                         subType = "wall";
+                    }
+                    case "city_wall", "retaining_wall" -> {
+                        type = StructureType.WALL;
+                        subType = barrier;
                     }
                     case "fence" -> {
                         type = StructureType.FENCE;
@@ -2624,18 +3327,17 @@ public class OsmStructureIndex {
                         type = StructureType.HEDGE;
                         subType = "hedge";
                     }
-                    default      -> {
+                    default -> {
                         type = StructureType.BARRIER;
                         subType = barrier;
                     }
                 }
         }
 
-        if (type == null) {
+        if (type == null && !"node".equals(objType)) {
             String landuse =
                 getTag(tags, "landuse");
             if (landuse != null) {
-                isArea = true;
                 switch (landuse) {
                     case "farmland", "orchard",
                          "vineyard", "farmyard",
@@ -2643,10 +3345,12 @@ public class OsmStructureIndex {
                          "plant_nursery" -> {
                         type = StructureType.FARMLAND;
                         subType = landuse;
+                        isArea = true;
                     }
                     case "forest" -> {
                         type = StructureType.FOREST;
                         subType = "forest";
+                        isArea = true;
                     }
                     case "meadow", "grass",
                          "village_green",
@@ -2655,18 +3359,22 @@ public class OsmStructureIndex {
                          "flowerbed" -> {
                         type = StructureType.MEADOW;
                         subType = landuse;
+                        isArea = true;
                     }
                     case "parking" -> {
                         type = StructureType.PARKING;
                         subType = "parking";
+                        isArea = true;
                     }
-                    case "quarry" -> {
+                    case "quarry", "landfill" -> {
                         type = StructureType.ROCK;
-                        subType = "quarry";
+                        subType = landuse;
+                        isArea = true;
                     }
                     default -> {
-                        type = StructureType.MEADOW;
-                        subType = landuse;
+                        // Carto Description rule: administrative/zoning landuse
+                        // (residential, commercial, retail, industrial, military,
+                        // railway) defines human use only — 0 artificial ground blocks.
                     }
                 }
             }
@@ -2689,13 +3397,12 @@ public class OsmStructureIndex {
                         isArea = true;
                     }
                     case "wetland", "mangrove", "glacier", "beach" -> {
-                        // Area hints only; not structure-painter features.
                         type = StructureType.BIOME_AREA;
                         subType = "mangrove".equals(getTag(tags, "wetland"))
                                 ? "mangrove" : natural;
                         isArea = true;
                     }
-                    case "sand" -> {
+                    case "sand", "mud" -> {
                         type = StructureType.SAND;
                         subType = natural;
                         isArea = true;
@@ -2705,6 +3412,12 @@ public class OsmStructureIndex {
                         type = StructureType.ROCK;
                         subType = natural;
                         isArea = true;
+                    }
+                    case "cliff" -> {
+                        if (!"node".equals(objType)) {
+                            type = StructureType.WALL;
+                            subType = "cliff";
+                        }
                     }
                     case "tree_row" -> {
                         type = StructureType.TREE_ROW;
@@ -2725,11 +3438,6 @@ public class OsmStructureIndex {
             if (manMade != null) {
                 switch (manMade) {
                     case "bridge" -> {
-                        // Durgam Cheruvu 761604461: man_made=bridge
-                        // + bridge:structure, no highway / bridge=yes.
-                        // Was outline-only (never placed). Now a real
-                        // BRIDGE; closed rings collapse to a centerline
-                        // after geometry is read.
                         type = StructureType.BRIDGE;
                         subType = "bridge";
                         isArea = true;
@@ -2742,19 +3450,39 @@ public class OsmStructureIndex {
                          "dyke" -> {
                         type = StructureType.PIER;
                         subType = manMade;
-                        // piers can be mapped as areas
                         isArea = "yes".equals(
                             getTag(tags, "area"));
                     }
+                    case "pipeline" -> {
+                        if (!"node".equals(objType)
+                                && ("overground".equals(locationTag)
+                                    || "overhead".equals(locationTag)
+                                    || "surface".equals(locationTag)
+                                    || layer > 0)) {
+                            type = StructureType.BARRIER;
+                            subType = "pipeline";
+                        }
+                    }
                     case "tower", "chimney",
-                         "water_tower",
+                         "water_tower", "cooling_tower",
                          "lighthouse", "mast",
                          "flagpole",
                          "communications_tower",
                          "storage_tank",
-                         "silo" -> {
+                         "silo", "windmill",
+                         "obelisk", "crane", "cross" -> {
                         type = StructureType.TOWER;
-                        subType = manMade;
+                        String tType = getTag(tags, "tower:type");
+                        if ("cooling".equals(tType)) {
+                            subType = "cooling_tower";
+                        } else if ("bell_tower".equals(tType)) {
+                            subType = "bell_tower";
+                        } else if ("observation".equals(tType) || "watchtower".equals(tType)) {
+                            subType = "observation_tower";
+                        } else {
+                            subType = manMade;
+                        }
+                        isArea = !"node".equals(objType);
                     }
                     default -> { /* unhandled man_made value */ }
                 }
@@ -2797,35 +3525,62 @@ public class OsmStructureIndex {
                     || "pole".equals(power)) {
                 type = StructureType.PYLON;
                 subType = power;
+            } else if ("generator".equals(power)
+                    && "wind".equals(getTag(tags, "generator:source"))) {
+                type = StructureType.TOWER;
+                subType = "wind_turbine";
+                isArea = !"node".equals(objType);
             }
         }
 
-        if (type == null) {
+        if (type == null && !"node".equals(objType)) {
+            String golf = getTag(tags, "golf");
+            if (golf != null) {
+                switch (golf) {
+                    case "bunker" -> {
+                        type = StructureType.SAND;
+                        subType = "bunker";
+                        isArea = true;
+                    }
+                    case "green", "fairway", "tee" -> {
+                        type = StructureType.PARK;
+                        subType = "pitch";
+                        isArea = true;
+                    }
+                    default -> {}
+                }
+            }
+        }
+
+        if (type == null && !"node".equals(objType)) {
             String leisure =
                 getTag(tags, "leisure");
             if (leisure != null) {
-                isArea = true;
                 switch (leisure) {
                     case "park", "playground",
-                         "pitch", "dog_park",
-                         "golf_course",
-                         "recreation_ground",
-                         "nature_reserve",
-                         "track" -> {
+                         "dog_park",
+                         "recreation_ground" -> {
                         type = StructureType.PARK;
                         subType = leisure;
+                        isArea = true;
+                    }
+                    case "pitch", "golf_course", "track" -> {
+                        type = StructureType.PARK;
+                        subType = "pitch";
+                        isArea = true;
                     }
                     case "garden" -> {
                         type = StructureType.GARDEN;
                         subType = "garden";
+                        isArea = true;
                     }
-                    case "swimming_pool" -> {
+                    case "swimming_pool", "ice_rink" -> {
                         type = StructureType.POOL;
-                        subType = "swimming_pool";
+                        subType = leisure;
+                        isArea = true;
                     }
                     default -> {
-                        type = StructureType.GARDEN;
-                        subType = leisure;
+                        // nature_reserve and unknown leisure zones leave natural terrain intact
                     }
                 }
             }
@@ -2834,7 +3589,11 @@ public class OsmStructureIndex {
         if (type == null) {
             String amenity =
                 getTag(tags, "amenity");
-            if (amenity != null) {
+            if ("fountain".equals(amenity)) {
+                type = StructureType.TOWER;
+                subType = "fountain";
+                isArea = !"node".equals(objType);
+            } else if (amenity != null && !"node".equals(objType)) {
                 switch (amenity) {
                     case "parking" -> {
                         type = StructureType.PARKING;
@@ -2856,7 +3615,78 @@ public class OsmStructureIndex {
             }
         }
 
+        // Type-3 standalone historic & artwork landmarks (statues, obelisks,
+        // monuments, city gates, wayside crosses) when not already a BUILDING.
+        if (type == null) {
+            String historic = getTag(tags, "historic");
+            String artwork = "artwork".equals(getTag(tags, "tourism"))
+                ? getTag(tags, "artwork_type") : null;
+            if (historic != null) {
+                String memType = getTag(tags, "memorial");
+                switch (historic) {
+                    case "city_gate", "arch" -> {
+                        type = StructureType.TOWER;
+                        subType = "city_gate";
+                        isArea = !"node".equals(objType);
+                    }
+                    case "wayside_cross" -> {
+                        type = StructureType.TOWER;
+                        subType = "wayside_cross";
+                        isArea = false;
+                    }
+                    case "monument" -> {
+                        type = StructureType.TOWER;
+                        subType = "obelisk".equals(memType) ? "obelisk"
+                            : ("statue".equals(memType) ? "statue" : "monument");
+                        isArea = !"node".equals(objType);
+                    }
+                    case "memorial" -> {
+                        if (!"plaque".equals(memType)
+                                && !"stolperstein".equals(memType)
+                                && !"blue_plaque".equals(memType)
+                                && !"bench".equals(memType)) {
+                            type = StructureType.TOWER;
+                            subType = "statue".equals(memType) || "bust".equals(memType) ? "statue"
+                                : ("obelisk".equals(memType) || "column".equals(memType) ? "obelisk" : "memorial");
+                            isArea = !"node".equals(objType);
+                        }
+                    }
+                    default -> {}
+                }
+            } else if (artwork != null) {
+                switch (artwork) {
+                    case "statue", "sculpture", "bust" -> {
+                        type = StructureType.TOWER;
+                        subType = "statue";
+                        isArea = !"node".equals(objType);
+                    }
+                    case "obelisk" -> {
+                        type = StructureType.TOWER;
+                        subType = "obelisk";
+                        isArea = !"node".equals(objType);
+                    }
+                    default -> {}
+                }
+            }
+        }
+
+        Map<String, String> rawTagMap = null;
+        if ("node".equals(objType)) {
+            rawTagMap = extractRawTags(tags);
+            OsmBlockMappingRegistry.NodePrefabRule prefab =
+                OsmBlockMappingRegistry.resolveNodePrefab(rawTagMap);
+            if (prefab != null) {
+                type = StructureType.NODE_FEATURE;
+                subType = prefab.subType();
+                isArea = false;
+                tunnel = false;
+            }
+        }
+
         if (type == null) return null;
+        if (rawTagMap == null) {
+            rawTagMap = extractRawTags(tags);
+        }
 
         // ── GEOMETRY ──────────────────────────────
         List<OsmNode> nodeList = new ArrayList<>();
@@ -2864,17 +3694,25 @@ public class OsmStructureIndex {
             if (obj.has("lat") && obj.has("lon"))
                 nodeList.add(new OsmNode(
                     obj.get("lat").getAsDouble(),
-                    obj.get("lon").getAsDouble()));
+                    obj.get("lon").getAsDouble(),
+                    osmId));
         } else if (obj.has("geometry")) {
             JsonArray geom =
                 obj.getAsJsonArray("geometry");
+            JsonArray nodeRefs = obj.has("nodes")
+                && obj.get("nodes").isJsonArray()
+                ? obj.getAsJsonArray("nodes") : null;
             for (int i = 0; i < geom.size(); i++) {
                 JsonObject g =
                     geom.get(i).getAsJsonObject();
-                if (g.has("lat") && g.has("lon"))
+                if (g.has("lat") && g.has("lon")) {
+                    long refNodeId = (nodeRefs != null && i < nodeRefs.size())
+                        ? nodeRefs.get(i).getAsLong() : 0L;
                     nodeList.add(new OsmNode(
                         g.get("lat").getAsDouble(),
-                        g.get("lon").getAsDouble()));
+                        g.get("lon").getAsDouble(),
+                        refNodeId));
+                }
             }
         } else if (obj.has("members")) {
             if (!isArea) {
@@ -2883,34 +3721,23 @@ public class OsmStructureIndex {
                 // artificial line between unrelated member endpoints.
                 nodeList.addAll(joinLinearRelationMembers(obj));
             } else {
-                for (JsonElement m : obj.getAsJsonArray("members")) {
-                    JsonObject mObj = m.getAsJsonObject();
-                    String role = mObj.has("role") ? mObj.get("role").getAsString() : "";
-                    if (!("outer".equals(role) || role.isEmpty()) || !mObj.has("geometry")) continue;
-                    for (JsonElement pointEl : mObj.getAsJsonArray("geometry")) {
-                        JsonObject point = pointEl.getAsJsonObject();
-                        if (point.has("lat") && point.has("lon"))
-                            nodeList.add(new OsmNode(point.get("lat").getAsDouble(),
-                                    point.get("lon").getAsDouble()));
+                List<List<OsmNode>> outerRings = extractJoinedRelationRings(obj, false);
+                if (!outerRings.isEmpty()) {
+                    List<OsmNode> bestOuter = outerRings.get(0);
+                    for (List<OsmNode> cand : outerRings) {
+                        if (cand.size() > bestOuter.size()) bestOuter = cand;
                     }
+                    nodeList.addAll(bestOuter);
                 }
             }
         }
 
         List<OsmNode[]> innerRings = new ArrayList<>();
         if (obj.has("members")) {
-            for (JsonElement memberEl : obj.getAsJsonArray("members")) {
-                JsonObject member = memberEl.getAsJsonObject();
-                String role = member.has("role") ? member.get("role").getAsString() : "";
-                if (!"inner".equals(role) || !member.has("geometry")) continue;
-                List<OsmNode> ring = new ArrayList<>();
-                for (JsonElement pointEl : member.getAsJsonArray("geometry")) {
-                    JsonObject point = pointEl.getAsJsonObject();
-                    if (point.has("lat") && point.has("lon"))
-                        ring.add(new OsmNode(point.get("lat").getAsDouble(),
-                                point.get("lon").getAsDouble()));
+            for (List<OsmNode> ring : extractJoinedRelationRings(obj, true)) {
+                if (ring.size() >= 3) {
+                    innerRings.add(ring.toArray(new OsmNode[0]));
                 }
-                if (ring.size() >= 3) innerRings.add(ring.toArray(new OsmNode[0]));
             }
         }
 
@@ -2958,13 +3785,16 @@ public class OsmStructureIndex {
             type == StructureType.STREET_LAMP
             || type == StructureType.TREE
             || type == StructureType.TOWER
-            || type == StructureType.PYLON;
+            || type == StructureType.PYLON
+            || type == StructureType.NODE_FEATURE;
         if (!pointFeature && nodeList.size() < 2)
             return null;
 
         // ── NUMERIC TAGS ──────────────────────────
         String material =
             getTag(tags, "building:material");
+        if (material == null)
+            material = getTag(tags, "material");
         String name     = getTag(tags, "name");
         String surfaceTag = getTag(tags, "surface");
         String roofShape  =
@@ -2980,13 +3810,8 @@ public class OsmStructureIndex {
                 Integer.parseInt(levelsStr.trim()));
         } catch (NumberFormatException ignored) {}
 
-        double height = 0;
         String heightStr = getTag(tags, "height");
-        if (heightStr != null) try {
-            height = Double.parseDouble(
-                heightStr.replaceAll(
-                    "[^0-9.]", ""));
-        } catch (NumberFormatException ignored) {}
+        double height = parseDimensionMeters(heightStr);
 
         int lanes = 2;
         String lanesStr = getTag(tags, "lanes");
@@ -2998,17 +3823,12 @@ public class OsmStructureIndex {
         boolean oneWay = "yes".equals(
             getTag(tags, "oneway"));
 
-        double minHeight = 0;
         String minHStr =
             getTag(tags, "min_height");
         if (minHStr == null)
             minHStr = getTag(tags,
                 "building:min_height");
-        if (minHStr != null) try {
-            minHeight = Double.parseDouble(
-                minHStr.replaceAll(
-                    "[^0-9.]", ""));
-        } catch (NumberFormatException ignored) {}
+        double minHeight = parseDimensionMeters(minHStr);
         if (minHeight == 0) {
             String minLStr = getTag(tags,
                 "building:min_level");
@@ -3020,14 +3840,14 @@ public class OsmStructureIndex {
                     NumberFormatException ignored) {}
         }
 
-        double roofHeight = 0;
         String roofHStr =
             getTag(tags, "roof:height");
-        if (roofHStr != null) try {
-            roofHeight = Double.parseDouble(
-                roofHStr.replaceAll(
-                    "[^0-9.]", ""));
-        } catch (NumberFormatException ignored) {}
+        double roofHeight = parseDimensionMeters(roofHStr);
+
+        if (type == StructureType.BUILDING || type == StructureType.BUILDING_PART) {
+            height = normalizeBuildingHeightMeters(
+                height, levels, roofHeight, subType, roofShape, heightStr);
+        }
 
         double roofDir = 0;
         String roofDirStr =
@@ -3043,15 +3863,82 @@ public class OsmStructureIndex {
         String roofColour =
             getTag(tags, "roof:colour");
 
+        // Underground handling removed for buildings, roads, rail, and waterways.
+        boolean effectiveTunnel = false;
+
+        double approxLenM = 0.0;
+        for (int ni = 0; ni < nodeList.size() - 1; ni++) {
+            OsmNode a = nodeList.get(ni);
+            OsmNode b = nodeList.get(ni + 1);
+            double dLat = (b.lat - a.lat) * 111320.0;
+            double dLon = (b.lon - a.lon) * 111320.0
+                * Math.cos(Math.toRadians(
+                    (a.lat + b.lat) * 0.5));
+            approxLenM += Math.sqrt(
+                dLat * dLat + dLon * dLon);
+        }
+
+        int rawExplicitLevels = 0;
+        if (levelsStr != null) try {
+            rawExplicitLevels = Integer.parseInt(
+                levelsStr.trim());
+        } catch (NumberFormatException ignored) {}
+
         OsmStructure parsed = new OsmStructure(type, subType, name,
             nodeList.toArray(new OsmNode[0]),
             isArea, osmId, material, levels, height,
             roofShape, roofMat, surfaceTag, lanes,
             oneWay, minHeight, roofHeight, roofDir,
             colour, roofColour, isPart, 0, layer,
-            tunnel, isRailBridge, bridgeStructure,
+            effectiveTunnel, isRailBridge, bridgeStructure,
             startYear, endYear);
         parsed.innerRings = innerRings.toArray(new OsmNode[0][]);
+        parsed.osmElementType = (objType == null || objType.isBlank()) ? "way" : objType;
+        parsed.rawTags = rawTagMap;
+        parsed.levelTag = levelTag;
+        parsed.inclineTag = inclineTag;
+        parsed.escalator = isEscalator;
+        parsed.handrailMode = handrailMode;
+        parsed.indoorUpperLevel = type != StructureType.BRIDGE
+            && type != StructureType.BUILDING
+            && type != StructureType.BUILDING_PART
+            && OsmLayerRules.isUpperIndoorLevel(
+                subType, indoorTag, levelTag);
+        if (type == StructureType.BUILDING
+                || type == StructureType.BUILDING_PART) {
+            parsed.underground = false;
+        } else if (type == StructureType.ROAD
+                || type == StructureType.FOOTWAY
+                || type == StructureType.CYCLEWAY
+                || type == StructureType.RAILWAY
+                || type == StructureType.RUNWAY) {
+            parsed.underground = false;
+            parsed.buildingPassage = surfacePassage;
+        } else if (type == StructureType.PLATFORM) {
+            // Rail platforms: underground handling removed with the rail category.
+            parsed.underground = false;
+        } else if (type != StructureType.BRIDGE) {
+            parsed.underground = OsmLayerRules
+                .isUndergroundNonBuildingFeature(
+                    tunnelTag, coveredTag, locationTag,
+                    indoorTag, levelTag, layer);
+            parsed.buildingPassage = !parsed.underground
+                && surfacePassage;
+        }
+        parsed.tunnelShape = OsmLayerRules
+            .resolveTunnelShape(
+                type, subType, effectiveTunnel,
+                parsed.buildingPassage,
+                tunnelTag, tunnelStructureTag,
+                coveredTag, locationTag,
+                indoorTag, levelTag, layer,
+                approxLenM);
+        parsed.hasValidLayerContext =
+            OsmLayerRules.hasValidWayLayerContext(
+                type == StructureType.BRIDGE || hasBridgeTag,
+                parsed.underground,
+                parsed.buildingPassage,
+                subType, locationTag, indoorTag);
         // Mappers' explicit width=* beats any per-highway-type guess.
         String widthStr = getTag(tags, "width");
         if (widthStr != null) try {
@@ -3064,6 +3951,20 @@ public class OsmStructureIndex {
     }
 
     // ── HELPERS ───────────────────────────────────────────────
+
+    private static Map<String, String> extractRawTags(JsonObject tags) {
+        if (tags == null || tags.size() == 0) return java.util.Collections.emptyMap();
+        Map<String, String> out = new java.util.LinkedHashMap<>(tags.size());
+        for (Map.Entry<String, JsonElement> e : tags.entrySet()) {
+            JsonElement v = e.getValue();
+            if (v != null && v.isJsonPrimitive()) {
+                out.put(e.getKey().intern(), v.getAsString());
+            }
+        }
+        return out.isEmpty()
+            ? java.util.Collections.emptyMap()
+            : java.util.Collections.unmodifiableMap(out);
+    }
 
     private BridgeStructure resolveBridgeType(
             String bridgeTagValue,

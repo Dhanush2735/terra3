@@ -7,6 +7,7 @@ import com.mojang.serialization.Codec;
 
 import net.buildtheearth.terraplusplus.client.TerraCreateWorldScreen;
 import net.buildtheearth.terraplusplus.commands.TerraCheckCommand;
+import net.buildtheearth.terraplusplus.commands.TerraOsmCommand;
 import net.buildtheearth.terraplusplus.commands.TpllCommand;
 import net.buildtheearth.terraplusplus.config.TerraConfig;
 import net.buildtheearth.terraplusplus.config.TerraWorldConfig;
@@ -14,6 +15,8 @@ import net.buildtheearth.terraplusplus.dataset.DatasetManager;
 import net.buildtheearth.terraplusplus.debug.TerrainDiagnostic;
 import net.buildtheearth.terraplusplus.generator.TerraChunkGenerator;
 import net.buildtheearth.terraplusplus.generator.osm.AsyncStructureManager;
+import net.buildtheearth.terraplusplus.generator.osm.OsmBlockAttributionIndex;
+import net.buildtheearth.terraplusplus.generator.osm.OsmBlockMappingRegistry;
 import net.buildtheearth.terraplusplus.generator.osm.StructureTickHandler;
 import net.buildtheearth.terraplusplus.projection.ProjectionRegistry;
 
@@ -67,6 +70,7 @@ public class TerraPlusPlus {
         ModLoadingContext.get().registerConfig(ModConfig.Type.COMMON, TerraConfig.SPEC);
 
         MinecraftForge.EVENT_BUS.register(this);
+        MinecraftForge.EVENT_BUS.addListener(TerraOsmCommand::onRightClickBlock);
 
         modEventBus.addListener((FMLCommonSetupEvent event) -> {
             CompletableFuture.runAsync(TerrainDiagnostic::runFullCheck);
@@ -76,6 +80,7 @@ public class TerraPlusPlus {
     private void commonSetup(final FMLCommonSetupEvent event) {
         event.enqueueWork(() -> {
             ProjectionRegistry.register();
+            OsmBlockMappingRegistry.ensureLoaded();
             datasetManager = new DatasetManager();
         });
     }
@@ -83,6 +88,7 @@ public class TerraPlusPlus {
     @SubscribeEvent
     public void onServerStopping(ServerStoppingEvent event) {
         LOGGER.info("Terra++ shutting down...");
+        OsmBlockAttributionIndex.flushAll();
 
         if (datasetManager != null) {
             datasetManager.shutdown();
@@ -104,6 +110,7 @@ public class TerraPlusPlus {
     public void onRegisterCommands(RegisterCommandsEvent event) {
         TpllCommand.register(event.getDispatcher());
         TerraCheckCommand.register(event.getDispatcher());
+        TerraOsmCommand.register(event.getDispatcher());
     }
 
     /**

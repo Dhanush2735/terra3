@@ -21,6 +21,7 @@ import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import net.buildtheearth.terraplusplus.generator.historical.HistoricalDateParser;
 import net.buildtheearth.terraplusplus.generator.historical.TerraTimeManager;
+import net.buildtheearth.terraplusplus.generator.osm.OsmLayerRules;
 import net.buildtheearth.terraplusplus.generator.util.OverpassRateLimiter;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -812,6 +813,14 @@ public class OhmWaterIndex {
         String landuse  = getTag(tags, "landuse");
         String wetland  = getTag(tags, "wetland");
         String name     = getTag(tags, "name");
+
+        if (OsmLayerRules.isSubsurfaceWaterway(
+                waterway,
+                getTag(tags, "tunnel"),
+                getTag(tags, "covered"),
+                getTag(tags, "location"))) {
+            return null;
+        }
 
         WaterBodyInfo.WaterType type = null;
         boolean isArea = false;

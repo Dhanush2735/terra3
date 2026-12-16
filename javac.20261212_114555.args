@@ -1,0 +1,17 @@
+-encoding
+UTF-8
+-cp
+/tmp/libs/gson-2.10.1.jar:/tmp/libs/log4j-api-2.20.0.jar:/tmp/libs/lombok-1.18.30.jar
+-processorpath
+/tmp/libs/lombok-1.18.30.jar
+-sourcepath
+src/main/java
+-d
+/tmp/cls17
+-XDmaxerrs=5000
+-XDshould-stop.ifError=FLOW
+src/main/java/net/buildtheearth/terraplusplus/generator/osm/OsmStructureIndex.java
+src/main/java/net/buildtheearth/terraplusplus/generator/osm/OsmLayerRules.java
+src/main/java/net/buildtheearth/terraplusplus/generator/osm/ChainFloorResolver.java
+src/main/java/net/buildtheearth/terraplusplus/generator/osm/UndergroundHallGeometry.java
+src/main/java/net/buildtheearth/terraplusplus/generator/osm/OsmStructureGenerator.java
