@@ -57,7 +57,10 @@ public class TerraChunkGenerator extends ChunkGenerator {
             // Axis 6: which universe this dimension hosts.
             Codec.STRING.optionalFieldOf("universe",
                     UniverseTransforms.PRIME)
-                .forGetter(g -> g.universeId)
+                .forGetter(g -> g.universeId),
+            net.buildtheearth.terraplusplus.config.WorldWayPatch.CODEC
+                .optionalFieldOf("studio_way_edits",net.buildtheearth.terraplusplus.config.WorldWayPatch.EMPTY)
+                .forGetter(g -> g.studioPatch)
         ).apply(i, TerraChunkGenerator::new));
 
     // ── CONSTANTS ─────────────────────────────────────────────
@@ -178,6 +181,11 @@ public class TerraChunkGenerator extends ChunkGenerator {
     private final String projectionName;
     private final int zoom;
     /** Axis 6: universe id hosted by this generator/dimension. */
+    private final net.buildtheearth.terraplusplus.config.WorldWayPatch studioPatch;
+    public String studioChanges(){return studioPatch.json();}
+    public TerraChunkGenerator withStudioChanges(net.buildtheearth.terraplusplus.config.WorldWayPatch patch){
+        return new TerraChunkGenerator(biomeSource,projectionName,zoom,worldConfig,universeId,patch);
+    }
     private final String universeId;
     public String getUniverseId(){ return universeId; }
     private volatile TerraWorldConfig worldConfig;
@@ -437,7 +445,12 @@ public class TerraChunkGenerator extends ChunkGenerator {
     // ── CONSTRUCTORS ──────────────────────────────────────────
     public TerraChunkGenerator(BiomeSource bs,String pn,
             int z,TerraWorldConfig wc,String universe){
+        this(bs,pn,z,wc,universe,net.buildtheearth.terraplusplus.config.WorldWayPatch.EMPTY);
+    }
+    private TerraChunkGenerator(BiomeSource bs,String pn,int z,TerraWorldConfig wc,String universe,
+            net.buildtheearth.terraplusplus.config.WorldWayPatch patch){
         super(bs);
+        studioPatch=patch;
         projectionName=pn;zoom=z;worldConfig=wc;
         universeId=UniverseTransforms.get(universe).id();
         // The PRIME generator is the shared singleton other
@@ -449,6 +462,11 @@ public class TerraChunkGenerator extends ChunkGenerator {
         LOGGER.info("TerraChunkGenerator: proj={} zoom={}"
             +" Y=[{},{}] universe={} cfg={}",
             pn,z,MY,XY,universeId,wc);
+        final long stationWayId=500394344L;
+        LOGGER.info("[World Studio] station layer trace build=trace-v1");
+        LOGGER.info("[World Studio] station way {} layer edit: present={} value={}",
+            stationWayId,patch.hasTagOverride(stationWayId,"layer"),
+            patch.tagOverrideValue(stationWayId,"layer"));
     }
     public TerraChunkGenerator(BiomeSource bs,String pn,
             int z,TerraWorldConfig wc){
@@ -916,6 +934,7 @@ public class TerraChunkGenerator extends ChunkGenerator {
                         .generator.osm.OvertureOsmIndex
                         .getInstance().getStructuresForArea(
                             mnLa, mxLa, mnLo, mxLo, 0);
+                    if(ovOsm!=null&&!studioPatch.empty())ovOsm=ovOsm.stream().filter(candidateWay->!getStructureIndex().reservedFallback(candidateWay)).toList();
                     if (ovOsm != null && !ovOsm.isEmpty()) {
                         int year = TerraTimeManager.getCurrentYear();
                         List<OsmStructureIndex.OsmStructure> vis =
@@ -954,6 +973,7 @@ public class TerraChunkGenerator extends ChunkGenerator {
                         .generator.osm.OvertureOsmIndex
                         .getInstance().getStructuresForArea(
                             mnLa, mxLa, mnLo, mxLo, 0);
+                    if(ovOsm!=null&&!studioPatch.empty())ovOsm=ovOsm.stream().filter(candidateWay->!getStructureIndex().reservedFallback(candidateWay)).toList();
                     if (ovOsm != null && !ovOsm.isEmpty()) {
                         net.buildtheearth.terraplusplus
                             .generator.historical
@@ -1088,6 +1108,7 @@ public class TerraChunkGenerator extends ChunkGenerator {
                                 vPrints,all);
                             for(var raw:vb){
                                 var b=raw.shifted(vShift.dLat,vShift.dLon);
+                                if(getStructureIndex().reserved(b))continue;
                                 if(SourceCooperativeIndex
                                         .overlapsExisting(b,all))
                                     continue;
@@ -1126,6 +1147,7 @@ public class TerraChunkGenerator extends ChunkGenerator {
                                 for(var raw:ob){
                                     var b=raw.shifted(
                                         mShift.dLat,mShift.dLon);
+                                        if(getStructureIndex().reserved(b))continue;
                                     // Lowest tier: yield to
                                     // OSM and to VIDA.
                                     if(overlaps(b,all))
@@ -1178,6 +1200,7 @@ public class TerraChunkGenerator extends ChunkGenerator {
                         .getInstance()
                         .getStructuresForArea(
                             mnLa,mxLa,mnLo,mxLo,6000);
+                    if(ovOsm!=null&&!studioPatch.empty())ovOsm=ovOsm.stream().filter(candidateWay->!getStructureIndex().reservedFallback(candidateWay)).toList();
                     if(ovOsm!=null&&!ovOsm.isEmpty())
                         all.addAll(ovOsm);
                     // VIDA (Google) — appetizer tier 2
@@ -1188,6 +1211,7 @@ public class TerraChunkGenerator extends ChunkGenerator {
                                 1500,null);
                         if(vb!=null)
                             for(var b:vb){
+                            if(getStructureIndex().reserved(b))continue;
                                 if(SourceCooperativeIndex
                                         .overlapsExisting(b,all))
                                     continue;
@@ -1202,6 +1226,7 @@ public class TerraChunkGenerator extends ChunkGenerator {
                                     mnLa,mxLa,mnLo,mxLo,1500);
                             if(ob!=null)
                                 for(var b:ob){
+                                if(getStructureIndex().reserved(b))continue;
                                     if(overlaps(b,all))continue;
                                     all.add(b.toOsmStructure());}
                         }
@@ -2910,7 +2935,7 @@ for (int lx = 0; lx < 16; lx++) {
     private OsmStructureIndex getStructureIndex(){
         if(structureIndex==null)synchronized(this){
             if(structureIndex==null){
-                structureIndex=new OsmStructureIndex();
+                structureIndex=new OsmStructureIndex(studioPatch);
                 // APPETIZER race guard: lets markServed detect
                 // "tile already arrived" and self-swap (the
                 // standalone RACE TEST caught chunks that would
@@ -4194,6 +4219,7 @@ for (int lx = 0; lx < 16; lx++) {
                                 vPrints,all);
                             for(var raw:vb){
                             var b=raw.shifted(vShift.dLat,vShift.dLon);
+                            if(getStructureIndex().reserved(b))continue;
                             if(SourceCooperativeIndex
                                     .overlapsExisting(b,all))
                                 continue;
@@ -4267,6 +4293,7 @@ for (int lx = 0; lx < 16; lx++) {
                                 for(var raw:ob){
                                     var b=raw.shifted(
                                         mShift.dLat,mShift.dLon);
+                                        if(getStructureIndex().reserved(b))continue;
                                     if(!blk.isEmpty()
                                             &&overlaps(
                                                 b,blk))
@@ -4306,6 +4333,7 @@ for (int lx = 0; lx < 16; lx++) {
                         .getInstance().getStructuresForArea(
                             mnLa,mxLa,mnLo,mxLo,
                             GEN_APPETIZER_WAIT_MS);
+                    if(ovOsm!=null&&!studioPatch.empty())ovOsm=ovOsm.stream().filter(candidateWay->!getStructureIndex().reservedFallback(candidateWay)).toList();
                     if(ovOsm!=null&&!ovOsm.isEmpty()){
                         int yr=TerraTimeManager
                             .getCurrentYear();

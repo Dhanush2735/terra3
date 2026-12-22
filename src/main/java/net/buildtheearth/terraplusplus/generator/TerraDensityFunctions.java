@@ -182,6 +182,17 @@ public class TerraDensityFunctions {
     }
 
     private volatile WaterBodyQuerySource waterBodyQuery = null;
+    /** Memory-only water profile; classify() alone does not include inland riverbeds. */
+    public int undergroundBedY(double lat,double lon,int fallback){
+        var source=waterBodyQuery;
+        if(source==null)return fallback;
+        double elevation=getElevationInterpolated(lat,lon);
+        if(!Double.isFinite(elevation))return fallback;
+        WaterBodyInfo water=source.query(lat,lon,elevation);
+        if(water==null || !water.isWater)return fallback;
+        int top=water.waterSurfaceY>0?water.waterSurfaceY:elevMetersToSurfaceY(elevation,true);
+        return Math.min(fallback,top-Math.max(2,water.profileDepthBlocks()));
+    }
     public void setWaterBodyQuerySource(WaterBodyQuerySource src) {
         this.waterBodyQuery = src;
     }
@@ -958,9 +969,18 @@ public class TerraDensityFunctions {
     }
 
     private double getElevationInterpolatedRaw(double latitude, double longitude) {
+        return sampleRaw(latitude,longitude,-50);
+    }
+
+    /** Preview in real metres before universe transforms. Preserve actual -50 m values. */
+    public double previewMeters(double latitude,double longitude){
+        return sampleRaw(latitude,longitude,Double.NaN);
+    }
+
+    private double sampleRaw(double latitude, double longitude,double missing) {
         if (Double.isNaN(latitude)  || Double.isNaN(longitude)
                 || latitude  <= -85 || latitude  >= 85
-                || longitude < -180 || longitude > 180) return -50;
+                || longitude < -180 || longitude > 180) return missing;
         try {
             // ── OLD BOOK ONLY (TEST MODE) ─────────────
             // The old book answers everything; the new book
@@ -984,7 +1004,7 @@ public class TerraDensityFunctions {
                         latitude, longitude);
                 if (!Double.isNaN(bathyElev) && bathyElev < -1.0)
                     return bathyElev;
-                return -50;
+                return missing;
             }
             double elev = getElevationBilinear(latitude, longitude, this.zoom);
 
@@ -1049,7 +1069,7 @@ public class TerraDensityFunctions {
                     else if (bathyElev < elev) elev = bathyElev;
                 }
             }
-            if (Double.isNaN(elev)) elev = -50;
+            if (Double.isNaN(elev)) elev = missing;
             if (elevDebug.getAndIncrement() < 15)
                 LOGGER.info("Elev: lat={} lon={} -> {}m",
                         String.format("%.4f", latitude),
@@ -1057,7 +1077,7 @@ public class TerraDensityFunctions {
                         String.format("%.1f", elev));
             return elev;
         } catch (Exception e) {
-            return -50;
+            return missing;
         }
     }
 

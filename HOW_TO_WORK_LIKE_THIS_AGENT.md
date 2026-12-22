@@ -1,3 +1,5 @@
+> Current continuity guide: read [WORK_STANDARD.md](WORK_STANDARD.md) and [CURRENT_HANDOFF.md](CURRENT_HANDOFF.md) first. Historical details below may refer to old paths or builds.
+
 # HOW TO WORK IDENTICALLY IN EVERY NEW CHAT (Agent Playbook)
 
 **For the Future Assistant:** Read this entire file alongside `/home/user/B/terra3/START_HERE_NEW_CHAT.md` before touching any code. Follow every habit below strictly—this is the exact workflow that produced verified, first-try Forge builds and block-accurate world diagnostics for the owner.

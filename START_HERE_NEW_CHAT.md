@@ -1,3 +1,5 @@
+> Current continuity guide: read [WORK_STANDARD.md](WORK_STANDARD.md) and [CURRENT_HANDOFF.md](CURRENT_HANDOFF.md) first. Historical details below may refer to old paths or builds.
+
 # START HERE — READ THIS FIRST IN ANY NEW CHAT
 
 ## FOR THE OWNER (simple words)

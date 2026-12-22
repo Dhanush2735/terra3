@@ -458,11 +458,22 @@ public class StructureTickHandler {
 
             // ── PLACE STRUCTURES ─────────────────────────────
             try {
-                int from = Math.min(entry.nextStructureIndex, entry.structures.size());
-                int to = Math.min(entry.structures.size(), from + MAX_STRUCTURES_PER_BATCH);
-                List<OsmStructureIndex.OsmStructure> batch =
-                    TerraChunkGenerator.deduplicateStructures(entry.structures.subList(from, to));
+                int year=config.timeEnabled?TerraTimeManager.getCurrentYear():0;
+                if(entry.placement==null || entry.placementYear!=year){
+                    var all=new ArrayList<>(TerraChunkGenerator.deduplicateStructures(entry.structures));
+                    all.removeIf(s->(config.timeEnabled && !s.isVisibleAt(year))
+                            || (!isEnabled(s.type,config) && s.type!=OsmStructureIndex.StructureType.SURFACE_CONTEXT));
+                    entry.placement=new PlacementWindow<>(all,structureGen::sortStructuresForPlacement);
+                    entry.routeBatch=new OsmStructureGenerator.RouteBatch();
+                    entry.placementYear=year;
+                    entry.nextStructureIndex=0;
+                }
+                int total=entry.placement.context().size();
+                int from=entry.nextStructureIndex;
+                var batch=entry.placement.writes(from,MAX_STRUCTURES_PER_BATCH);
+                int to=from+batch.size();
                 int placed = placeStructuresInChunk(chunk, entry, level, batch);
+                if(placed<0){placementQueue.requeue(entry);continue;}
                 // Covers the normal async placement queue as well as the
                 // historical refresh path. Log only after successful placement.
                 TerraChunkGenerator.placementDuplicateTest(chunk.getPos(), batch);
@@ -472,19 +483,19 @@ public class StructureTickHandler {
                 totalBlocksPlaced.addAndGet(placed);
                 chunk.setUnsaved(true);
 
-                if (to < entry.structures.size()) {
+                if (to < total) {
                     placementQueue.requeueContinuation(entry);
                     if (dbgCount.getAndIncrement() < 20)
                         LOGGER.info("Placed {} blocks in [{},{}] batch {}-{} of {}",
                                 placed, entry.chunkX, entry.chunkZ, from, to,
-                                entry.structures.size());
+                                total);
                 } else {
                     placementQueue.markPlaced(entry);
                     totalChunksPlaced.incrementAndGet();
                     if (dbgCount.getAndIncrement() < 20)
                         LOGGER.info("Placed {} blocks in [{},{}] ({} structs attempt {})",
                                 placed, entry.chunkX, entry.chunkZ,
-                                entry.structures.size(), entry.placementAttempts);
+                                total, entry.placementAttempts);
                     // Resync once per finished entry, not once per partial batch.
                     sendChunkToClients(level, chunk);
                 }
@@ -1049,7 +1060,10 @@ public class StructureTickHandler {
             localStructures.add(structure);
         }
         if (localStructures.isEmpty()) return 0;
-        structureGen.sortStructuresForPlacement(localStructures);
+        // A platform and its hall may be hundreds of entries apart. Keep their
+        // floor details until the hall pass, but finalize lights per write batch.
+        var routeBatch=entry.routeBatch;
+        var context=entry.placement.context();
 
         structureGen.beginAttributionCapture();
         try {
@@ -1078,7 +1092,8 @@ public class StructureTickHandler {
                             || lon > s.maxLon+m)
                             continue;
                         boolean isBuried = s.tunnel || s.underground;
-                        if (isBuried) {
+                        if (isBuried && !OsmStructureGenerator.isBuriedRoute(s) && s.type!=OsmStructureIndex.StructureType.BUILDING && s.type!=OsmStructureIndex.StructureType.BUILDING_PART
+                                && !OsmStructureGenerator.isBuriedBarrierFeature(s)) {
                             if (buriedColumnDone) continue;
                             buriedColumnDone = true;
                         }
@@ -1087,7 +1102,7 @@ public class StructureTickHandler {
                                 pos.set(cx+lx, sy, cz+lz));
                         structureGen.placeSingleBlock(
                             chunk, pos, cx+lx, cz+lz, sy,
-                            s, lat, lon, localStructures);
+                            s, lat, lon, (isBuried || s.type==OsmStructureIndex.StructureType.BUILDING || s.type==OsmStructureIndex.StructureType.BUILDING_PART) ? context : localStructures, routeBatch);
                         BlockState after =
                             chunk.getBlockState(
                                 pos.set(cx+lx, sy, cz+lz));
@@ -1103,14 +1118,16 @@ public class StructureTickHandler {
                                 +"mid-place ({} blocks)",
                                 entry.chunkX, entry.chunkZ,
                                 blocksPlaced);
-                            return blocksPlaced;
+                            return -1; // retry this slice, never advance past a partial pass
                         }
                     }
                 }
             }
             if (isChunkStillValid(level, chunk)) {
                 structureGen.enforceChunkInvariants(chunk, pos, cx, cz, surfaceYs, valid);
-            }
+                structureGen.repairBuriedRoutesInChunk(chunk,pos,cx,cz,surfaceYs,geoLat,geoLon,valid,context,routeBatch);
+                structureGen.finishUndergroundLighting(chunk,routeBatch);
+            } else return -1;
             return blocksPlaced;
         } finally {
             structureGen.commitAttributionCapture(level, chunk.getPos(), false);
@@ -1144,8 +1161,8 @@ public class StructureTickHandler {
                  PARKING,
                  SAND, ROCK,
                  TREE_ROW, TREE,
-                 RUNWAY, APRON -> cfg.landuse;
-            case BIOME_AREA   -> false; // Terrain-only metadata, not a structure.
+                 RUNWAY, APRON, BURIED_WATERWAY -> cfg.landuse;
+            case SURFACE_CONTEXT, BIOME_AREA   -> false; // Terrain-only metadata, not a structure.
             case STREET_LAMP,
                  PYLON,
                  NODE_FEATURE -> cfg.streetLights;

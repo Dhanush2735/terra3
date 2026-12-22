@@ -204,9 +204,15 @@ dependencies {
         exclude group: 'org.geotools'
         exclude group: 'javax.media'
         exclude group: 'org.ejml'
+        // Keep the packaged runtime aligned with FlatGeobuf's generated code.
+        // FlatGeobuf 3.26.2 requires FlatBuffers 23.3.3; an older direct 2.0.3
+        // declaration was being conflict-upgraded while JarJar also emitted both jars.
+        exclude group: 'com.google.flatbuffers', module: 'flatbuffers-java'
+        // Minecraft supplies Guava; do not embed a second, newer copy through FlatGeobuf.
+        exclude group: 'com.google.guava', module: 'guava'
     }
     implementation 'org.locationtech.jts:jts-core:1.19.0'
-    implementation 'com.google.flatbuffers:flatbuffers-java:2.0.3'
+    implementation 'com.google.flatbuffers:flatbuffers-java:23.3.3'
     // PackedRTree.search touches Guava's LittleEndianDataInputStream.
     // Minecraft already ships guava 31.1-jre, so compileOnly is enough and we
     // must NOT jarJar it (that would shade a second copy into the classpath).
@@ -214,12 +220,14 @@ dependencies {
 
     jarJar(group: 'org.wololo', name: 'flatgeobuf', version: '[3.26.0,4.0.0)') {
         jarJar.pin(it, '3.26.2')
+        exclude group: 'com.google.flatbuffers', module: 'flatbuffers-java'
+        exclude group: 'com.google.guava', module: 'guava'
     }
     jarJar(group: 'org.locationtech.jts', name: 'jts-core', version: '[1.19.0,1.20.0)') {
         jarJar.pin(it, '1.19.0')
     }
-    jarJar(group: 'com.google.flatbuffers', name: 'flatbuffers-java', version: '[2.0.0,3.0.0)') {
-        jarJar.pin(it, '2.0.3')
+    jarJar(group: 'com.google.flatbuffers', name: 'flatbuffers-java', version: '[23.3.0,24.0.0)') {
+        jarJar.pin(it, '23.3.3')
     }
 
     implementation 'com.google.code.gson:gson:2.10.1'

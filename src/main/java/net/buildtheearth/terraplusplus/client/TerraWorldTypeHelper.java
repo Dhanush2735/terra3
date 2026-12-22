@@ -120,7 +120,7 @@ public class TerraWorldTypeHelper {
     // ── SERIALIZATION ─────────────────────────────────────────
 
     private static String serializeConfig(TerraWorldConfig c) {
-        return String.format(
+        return String.format(java.util.Locale.ROOT,
                 "{"
                 + "\"buildings\":%b,"
                 + "\"roads\":%b,"
@@ -135,6 +135,7 @@ public class TerraWorldTypeHelper {
                 + "\"building_detail\":%d,"
                 + "\"road_width_scale\":%.2f,"
                 + "\"cleanup_artifacts\":%b,"
+                + "\"vida_buildings\":%b,"
                 + "\"overture_buildings\":%b,"
                 + "\"overture_supplement\":%b,"
                 + "\"time_enabled\":%b,"
@@ -155,7 +156,7 @@ public class TerraWorldTypeHelper {
                 c.buildingDetail,
                 c.roadWidthScale,
                 c.cleanupArtifacts,
-                c.overtureBuildings,
+                c.vidaBuildings, c.overtureBuildings,
                 c.overtureSupplement,
                 c.timeEnabled,
                 c.timeScale,
@@ -214,7 +215,7 @@ public class TerraWorldTypeHelper {
                     cleanupArtifacts, overtureBuildings,
                     overtureSupplement,
                     timeEnabled, timeScale, baseYear,
-                    ohmEnabled);
+                    ohmEnabled,readBool(json,"vida_buildings",true));
         } catch (Exception e) {
             LOGGER.warn(
                     "Failed to parse pending config: {}",
@@ -315,7 +316,7 @@ public class TerraWorldTypeHelper {
                             )
                     )
                     .bounds(createScreen.width / 2 + 5,
-                            187, 150, 20)
+                            Math.min(187,createScreen.height-52), Math.min(150,createScreen.width/2-12), 20)
                     .build());
 
             addSpawnCoordBoxes(event, createScreen);
@@ -341,9 +342,9 @@ public class TerraWorldTypeHelper {
             return;
         }
 
-        int x = createScreen.width / 2 - 205;
-        int y = 187;
-        int w = 200;
+        int x = Math.max(6,createScreen.width / 2 - 205);
+        int y = Math.min(187,createScreen.height-52);
+        int w = createScreen.width/2-x-89;
         int h = 20;
 
         EditBox box = new EditBox(
@@ -352,6 +353,10 @@ public class TerraWorldTypeHelper {
                 Component.literal("Spawn lat lon"));
         bindSpawnBox(box);
         event.addListener(box);
+        event.addListener(net.minecraft.client.gui.components.Button.builder(
+                Component.literal("World Studio"),btn->Minecraft.getInstance().setScreen(
+                        new WorldStudioScreen(createScreen,box.getValue())))
+                .bounds(createScreen.width/2-85,y,80,20).build());
     }
 
     /** Vanilla EditBox gray vs chat §c red. */
@@ -393,7 +398,7 @@ public class TerraWorldTypeHelper {
         if (!hasBox) {
             return;
         }
-        int x = screen.width / 2 - 205;
+        int x = Math.max(6,screen.width / 2 - 205);
         boolean ok = true;
         for (var child : event.getScreen().children()) {
             if (child instanceof EditBox box
@@ -406,6 +411,6 @@ public class TerraWorldTypeHelper {
         event.getGuiGraphics().drawString(
                 Minecraft.getInstance().font,
                 ok ? "Spawn lat lon" : "Spawn lat lon  (invalid)",
-                x, 176, ok ? 0xA0A0A0 : SPAWN_TEXT_BAD, false);
+                x, Math.min(187,screen.height-52)-11, ok ? 0xA0A0A0 : SPAWN_TEXT_BAD, false);
     }
 }

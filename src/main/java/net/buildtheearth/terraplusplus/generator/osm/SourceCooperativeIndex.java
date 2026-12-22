@@ -433,6 +433,9 @@ public class SourceCooperativeIndex {
     private void triggerShardFetch(String iso, String shardId,
                                    double centreLat, double centreLon,
                                    String key, long delayMs) {
+        triggerShardFetch(iso,shardId,centreLat,centreLon,key,delayMs,false);
+    }
+    private void triggerShardFetch(String iso,String shardId,double centreLat,double centreLon,String key,long delayMs,boolean studio) {
         // Missing VIDA data is optional gap-fill work, never an immediate
         // terrain prerequisite. Delay cold work so OSM/OHM can satisfy dense
         // areas first, avoiding immediate contention with terrain and source
@@ -441,7 +444,7 @@ public class SourceCooperativeIndex {
         // the player is already travelling there, so starting late would
         // only guarantee the first chunks are born without VIDA.
         CompletableFuture.runAsync(() -> {
-            try { fetchShard(iso, shardId, centreLat, centreLon, key); }
+            try { fetchShard(iso, shardId, centreLat, centreLon, key,studio); }
             catch (Exception e) {
                 LOGGER.warn("VIDA region {} failed; retrying after {}s: {}",
                         key, RETRY_COOLDOWN_MS / 1000, e.toString());
@@ -484,13 +487,52 @@ public class SourceCooperativeIndex {
     /** Regions whose shard fetch is currently in flight. */
     public int getPendingCount() { return pendingShards.size(); }
 
+    private final VidaRegionDisk regions=new VidaRegionDisk(cacheDir);
+    private List<VidaBuilding> restoreRegion(String id){
+        byte[] bytes=regions.read(id);if(bytes==null)return null;
+        try(var in=new DataInputStream(new ByteArrayInputStream(bytes))){
+            int count=in.readInt();if(count<1||count>80000)return null;
+            var rows=new ArrayList<VidaBuilding>(count);
+            for(int i=0;i<count;i++){
+                double area=in.readDouble();int n=in.readInt();
+                if(!Double.isFinite(area)||n<3||n>65536||n>in.available()/16)return null;
+                var nodes=new OsmStructureIndex.OsmNode[n];
+                for(int j=0;j<n;j++){
+                    double a=in.readDouble(),b=in.readDouble();
+                    if(!(Math.abs(a)<=90&&Math.abs(b)<=180))return null;
+                    nodes[j]=new OsmStructureIndex.OsmNode(a,b);
+                }
+                rows.add(new VidaBuilding(nodes,area,true));
+            }
+            return in.available()==0?rows:null;
+        }catch(IOException ignored){return null;}
+    }
+    private void rememberRegion(String id,List<VidaBuilding> rows){
+        if(rows.isEmpty()||rows.size()>80000)return;
+        long size=4;for(var b:rows)size+=12+16L*b.nodes.length;
+        if(size>VidaRegionDisk.MAX)return;
+        var bytes=new ByteArrayOutputStream((int)size);
+        try(var out=new DataOutputStream(bytes)){
+            out.writeInt(rows.size());
+            for(var b:rows){out.writeDouble(b.area);out.writeInt(b.nodes.length);
+                for(var node:b.nodes){out.writeDouble(node.lat);out.writeDouble(node.lon);}}
+            regions.save(id,bytes.toByteArray());
+        }catch(IOException failed){LOGGER.debug("Optional VIDA region cache unavailable",failed);}
+    }
+
     private void fetchShard(String iso, String shardId,
                             double centreLat, double centreLon,
-                            String key) throws Exception {
+                            String key, boolean studio) throws Exception {
         // The .fgb download is shared per shard; only the parsed region is per-key.
         Path localFile = cacheDir.resolve(iso + "_" + shardId + ".fgb");
 
         if (!Files.exists(localFile)) {
+            String diskId=key+":"+centreLat+":"+centreLon+":"+RETAIN_HALF_DEG;
+            var resident=restoreRegion(diskId);
+            if(resident!=null){
+                storeRegion(key,resident,centreLat,centreLon,iso,shardId);
+                LOGGER.info("VIDA region disk hit {} ({} buildings)",key,resident.size());return;
+            }
             // ---- COLD START FAST PATH: fetch only the bytes we need ----
             // A VIDA shard is enormous (the Hyderabad one is 1.217 GB) but a
             // player needs a few km around themselves. FlatGeobuf stores a
@@ -509,9 +551,11 @@ public class SourceCooperativeIndex {
                     iso, shardId, centreLat, centreLon);
             if (ranged != null) {
                 storeRegion(key, ranged, centreLat, centreLon, iso, shardId);
+                rememberRegion(diskId,ranged);
                 return;
             }
 
+            if(studio)throw new IOException("Studio range unavailable; full shard skipped");
             URL url = new URL(VIDA_BASE_URL + iso + "/" + shardId + ".fgb");
             HttpURLConnection conn = (HttpURLConnection) url.openConnection();
             conn.setConnectTimeout(HTTP_TIMEOUT_MS);
@@ -1147,6 +1191,14 @@ public class SourceCooperativeIndex {
     }
 
     public List<VidaBuilding> getBuildingsForChunkBlocking(double minLat, double maxLat, double minLon, double maxLon, long timeoutMs, net.buildtheearth.terraplusplus.generator.EsaWorldCoverIndex esa) {
+        return lookupRegion(minLat,maxLat,minLon,maxLon,false);
+    }
+
+    public List<VidaBuilding> previewRegion(double minLat,double maxLat,double minLon,double maxLon){
+        return lookupRegion(minLat,maxLat,minLon,maxLon,true);
+    }
+
+    private List<VidaBuilding> lookupRegion(double minLat,double maxLat,double minLon,double maxLon,boolean preview){
         String shardId = getS2ShardId(minLat, minLon); String iso = getCountryISO(minLat, minLon);
         if (shardId == null) return List.of();
         double cLat = (minLat + maxLat) / 2.0, cLon = (minLon + maxLon) / 2.0;
@@ -1164,7 +1216,14 @@ public class SourceCooperativeIndex {
                 if (s.covers(minLat, maxLat, minLon, maxLon))
                     return filterBuildings(s, minLat, maxLat, minLon, maxLon);
         }
-        if (pendingShards.add(key))
+        if (preview) {
+            // Always check resident data first. Serialize only admission, never network I/O.
+            synchronized (pendingShards) {
+                if (!VidaPreviewPolicy.admit(pendingShards.size()) || !pendingShards.add(key)) return null;
+            }
+            try { triggerShardFetch(iso, shardId, cLat, cLon, key, 0L,true); }
+            catch (RuntimeException failed) { pendingShards.remove(key); throw failed; }
+        } else if (pendingShards.add(key))
             triggerShardFetch(iso, shardId, cLat, cLon, key);
         return null; 
     }

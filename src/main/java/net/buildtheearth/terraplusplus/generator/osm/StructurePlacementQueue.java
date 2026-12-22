@@ -59,6 +59,10 @@ public class StructurePlacementQueue {
         public int placementAttempts;
         /** Next structure index for bounded multi-tick placement batches. */
         public int nextStructureIndex;
+        // Server tick thread only. Lifetime is one queued snapshot, not the world.
+        PlacementWindow<OsmStructureIndex.OsmStructure> placement;
+        OsmStructureGenerator.RouteBatch routeBatch;
+        int placementYear;
 
         public PlacementEntry(int chunkX, int chunkZ,
                               List<OsmStructureIndex.OsmStructure> structures,

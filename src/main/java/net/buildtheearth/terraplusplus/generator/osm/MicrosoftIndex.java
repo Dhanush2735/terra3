@@ -432,7 +432,7 @@ public class MicrosoftIndex {
                 if (age < 30L * 24 * 60 * 60 * 1000) {
                     loadIndexFromFile(indexFile);
                     if (!msftIndex.isEmpty()) {
-                        msftIndexLoaded  = true;
+                        msftAvailable = true; msftIndexLoaded  = true;
                         msftIndexLoading = false;
                         LOGGER.info("Microsoft index from disk: {} quadkeys",
                                 msftIndex.size());
@@ -473,7 +473,7 @@ public class MicrosoftIndex {
                                 StandardCharsets.UTF_8);
                     } catch (Exception ignored) {}
                 }
-                msftIndexLoaded = true;
+                msftAvailable = true; msftIndexLoaded = true;
                 LOGGER.info("Microsoft index downloaded: {} quadkeys",
                         msftIndex.size());
             } else {
@@ -664,6 +664,28 @@ public class MicrosoftIndex {
     // TILE LOADED CHECK / PREFETCH
     // ================================================================
 
+    private final java.util.concurrent.atomic.AtomicLong studioRetryAt=new java.util.concurrent.atomic.AtomicLong();
+    /** Studio worker only. Do not publish a partial tile after a timed-out wait. */
+    public List<MicrosoftBuilding> previewRegion(double south,double north,double west,double east){
+        var keys=getTileKeysForArea(south,north,west,east);
+        long now=System.currentTimeMillis(),after=studioRetryAt.get();
+        if(!msftIndexLoaded&&!msftIndexLoading&&!msftAvailable&&now>=after&&studioRetryAt.compareAndSet(after,now+30000L))
+            dlPool.submit(this::loadMicrosoftIndex);
+        Map<Long,BuildingTile> snapshot=new HashMap<>();
+        for(long key:keys){
+            BuildingTile tile=memCache.get(key);
+            if(tile!=null&&tile.valid){snapshot.put(key,tile);continue;}
+            if(pending.size()>=12||pending.containsKey(key))continue;
+            // The shared worker checks disk before the network. Avoid dispatching
+            // cold misses until the dataset index is ready.
+            if(!msftIndexLoaded&&(!diskOk||!Files.exists(diskDir.resolve(Long.toHexString(key)+".json"))))continue;
+            triggerFetch(key,((int)(key>>32)+.5)*TILE_DEG,((int)key+.5)*TILE_DEG);
+        }
+        if(snapshot.size()!=keys.size())return null;
+        return collectFromKeys(keys,south-OVERLAP_MARGIN,north+OVERLAP_MARGIN,
+                west-OVERLAP_MARGIN,east+OVERLAP_MARGIN,false,snapshot);
+    }
+
     public boolean areTilesLoaded(double minLat, double maxLat,
                                    double minLon, double maxLon) {
         Set<Long> keys = getTileKeysForArea(minLat, maxLat, minLon, maxLon);
@@ -818,10 +840,14 @@ public class MicrosoftIndex {
                                                     double qMinLat, double qMaxLat,
                                                     double qMinLon, double qMaxLon,
                                                     boolean triggerFetch) {
+        return collectFromKeys(tileKeys,qMinLat,qMaxLat,qMinLon,qMaxLon,triggerFetch,memCache);
+    }
+    private List<MicrosoftBuilding> collectFromKeys(Set<Long> tileKeys,double qMinLat,double qMaxLat,
+            double qMinLon,double qMaxLon,boolean triggerFetch,Map<Long,BuildingTile> tiles){
         List<MicrosoftBuilding> result = new ArrayList<>();
         Set<Long> seenIds = new HashSet<>();
         for (long key : tileKeys) {
-            BuildingTile tile = memCache.get(key);
+            BuildingTile tile = tiles.get(key);
             if (tile == null && triggerFetch) {
                 int tLatI = (int) (key >> 32), tLonI = (int) key;
                 tile = query(tLatI * TILE_DEG + TILE_DEG / 2,

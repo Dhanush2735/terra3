@@ -23,11 +23,11 @@ public class TerraWorldConfig {
             boolean overtureBuildings,
             boolean overtureSupplement) {}
 
-    // ── PARTIAL RECORD B (fields 16-19) ──────────────────────
-    // Holds the 4 new time/OHM fields.
+    // ── PARTIAL RECORD B (fields 16-20) ──────────────────────
+    // Time/OHM fields and the VIDA source switch.
     private record PartB(
             boolean timeEnabled, int timeScale,
-            int baseYear, boolean ohmEnabled) {}
+            int baseYear, boolean ohmEnabled, boolean vidaBuildings) {}
 
     private static final Codec<PartA> CODEC_A =
             RecordCodecBuilder.create(i -> i.group(
@@ -91,7 +91,8 @@ public class TerraWorldConfig {
                             .forGetter(PartB::baseYear),
                     Codec.BOOL.optionalFieldOf(
                             "ohm_enabled", true)
-                            .forGetter(PartB::ohmEnabled)
+                            .forGetter(PartB::ohmEnabled),
+                    Codec.BOOL.optionalFieldOf("vida_buildings",true).forGetter(PartB::vidaBuildings)
             ).apply(i, PartB::new));
 
     // ── MAIN CODEC ────────────────────────────────────────────
@@ -118,7 +119,7 @@ public class TerraWorldConfig {
                             pair.getSecond().timeEnabled(),
                             pair.getSecond().timeScale(),
                             pair.getSecond().baseYear(),
-                            pair.getSecond().ohmEnabled()),
+                            pair.getSecond().ohmEnabled(),pair.getSecond().vidaBuildings()),
                     cfg -> com.mojang.datafixers.util.Pair.of(
                             new PartA(
                                     cfg.buildings,
@@ -140,7 +141,7 @@ public class TerraWorldConfig {
                                     cfg.timeEnabled,
                                     cfg.timeScale,
                                     cfg.baseYear,
-                                    cfg.ohmEnabled)));
+                                    cfg.ohmEnabled,cfg.vidaBuildings)));
 
     // ── TEMPORARY FEATURE SWITCH (owner directive) ────────────
     /**
@@ -280,6 +281,12 @@ public class TerraWorldConfig {
     }
 
     // ── WITH-ERS ──────────────────────────────────────────────
+    public TerraWorldConfig withVidaBuildings(boolean enabled) {
+        return new TerraWorldConfig(buildings,roads,railways,bridges,walls,gardens,landuse,
+                streetLights,naturalFeatures,waterBodies,buildingDetail,roadWidthScale,
+                cleanupArtifacts,overtureBuildings,overtureSupplement,timeEnabled,timeScale,
+                baseYear,ohmEnabled,enabled);
+    }
     public TerraWorldConfig withBuildings(boolean v) {
         return new TerraWorldConfig(v, roads, railways,
                 bridges, walls, gardens, landuse,
@@ -287,7 +294,7 @@ public class TerraWorldConfig {
                 buildingDetail, roadWidthScale,
                 cleanupArtifacts, overtureBuildings,
                 overtureSupplement, timeEnabled, timeScale,
-                baseYear, ohmEnabled);
+                baseYear, ohmEnabled, vidaBuildings);
     }
     public TerraWorldConfig withRoads(boolean v) {
         return new TerraWorldConfig(buildings, v, railways,
@@ -296,7 +303,7 @@ public class TerraWorldConfig {
                 buildingDetail, roadWidthScale,
                 cleanupArtifacts, overtureBuildings,
                 overtureSupplement, timeEnabled, timeScale,
-                baseYear, ohmEnabled);
+                baseYear, ohmEnabled, vidaBuildings);
     }
     public TerraWorldConfig withRailways(boolean v) {
         return new TerraWorldConfig(buildings, roads, v,
@@ -305,7 +312,7 @@ public class TerraWorldConfig {
                 buildingDetail, roadWidthScale,
                 cleanupArtifacts, overtureBuildings,
                 overtureSupplement, timeEnabled, timeScale,
-                baseYear, ohmEnabled);
+                baseYear, ohmEnabled, vidaBuildings);
     }
     public TerraWorldConfig withBridges(boolean v) {
         return new TerraWorldConfig(buildings, roads,
@@ -314,7 +321,7 @@ public class TerraWorldConfig {
                 buildingDetail, roadWidthScale,
                 cleanupArtifacts, overtureBuildings,
                 overtureSupplement, timeEnabled, timeScale,
-                baseYear, ohmEnabled);
+                baseYear, ohmEnabled, vidaBuildings);
     }
     public TerraWorldConfig withWalls(boolean v) {
         return new TerraWorldConfig(buildings, roads,
@@ -323,7 +330,7 @@ public class TerraWorldConfig {
                 buildingDetail, roadWidthScale,
                 cleanupArtifacts, overtureBuildings,
                 overtureSupplement, timeEnabled, timeScale,
-                baseYear, ohmEnabled);
+                baseYear, ohmEnabled, vidaBuildings);
     }
     public TerraWorldConfig withGardens(boolean v) {
         return new TerraWorldConfig(buildings, roads,
@@ -332,7 +339,7 @@ public class TerraWorldConfig {
                 buildingDetail, roadWidthScale,
                 cleanupArtifacts, overtureBuildings,
                 overtureSupplement, timeEnabled, timeScale,
-                baseYear, ohmEnabled);
+                baseYear, ohmEnabled, vidaBuildings);
     }
     public TerraWorldConfig withLanduse(boolean v) {
         return new TerraWorldConfig(buildings, roads,
@@ -341,7 +348,7 @@ public class TerraWorldConfig {
                 buildingDetail, roadWidthScale,
                 cleanupArtifacts, overtureBuildings,
                 overtureSupplement, timeEnabled, timeScale,
-                baseYear, ohmEnabled);
+                baseYear, ohmEnabled, vidaBuildings);
     }
     public TerraWorldConfig withStreetLights(boolean v) {
         return new TerraWorldConfig(buildings, roads,
@@ -350,7 +357,7 @@ public class TerraWorldConfig {
                 buildingDetail, roadWidthScale,
                 cleanupArtifacts, overtureBuildings,
                 overtureSupplement, timeEnabled, timeScale,
-                baseYear, ohmEnabled);
+                baseYear, ohmEnabled, vidaBuildings);
     }
     public TerraWorldConfig withNaturalFeatures(boolean v) {
         return new TerraWorldConfig(buildings, roads,
@@ -359,7 +366,7 @@ public class TerraWorldConfig {
                 buildingDetail, roadWidthScale,
                 cleanupArtifacts, overtureBuildings,
                 overtureSupplement, timeEnabled, timeScale,
-                baseYear, ohmEnabled);
+                baseYear, ohmEnabled, vidaBuildings);
     }
     public TerraWorldConfig withWaterBodies(boolean v) {
         return new TerraWorldConfig(buildings, roads,
@@ -368,7 +375,7 @@ public class TerraWorldConfig {
                 buildingDetail, roadWidthScale,
                 cleanupArtifacts, overtureBuildings,
                 overtureSupplement, timeEnabled, timeScale,
-                baseYear, ohmEnabled);
+                baseYear, ohmEnabled, vidaBuildings);
     }
     public TerraWorldConfig withBuildingDetail(int v) {
         return new TerraWorldConfig(buildings, roads,
@@ -376,7 +383,7 @@ public class TerraWorldConfig {
                 streetLights, naturalFeatures, waterBodies,
                 v, roadWidthScale, cleanupArtifacts,
                 overtureBuildings, overtureSupplement,
-                timeEnabled, timeScale, baseYear, ohmEnabled);
+                timeEnabled, timeScale, baseYear, ohmEnabled, vidaBuildings);
     }
     public TerraWorldConfig withRoadWidthScale(double v) {
         return new TerraWorldConfig(buildings, roads,
@@ -384,7 +391,7 @@ public class TerraWorldConfig {
                 streetLights, naturalFeatures, waterBodies,
                 buildingDetail, v, cleanupArtifacts,
                 overtureBuildings, overtureSupplement,
-                timeEnabled, timeScale, baseYear, ohmEnabled);
+                timeEnabled, timeScale, baseYear, ohmEnabled, vidaBuildings);
     }
     public TerraWorldConfig withCleanupArtifacts(boolean v) {
         return new TerraWorldConfig(buildings, roads,
@@ -392,7 +399,7 @@ public class TerraWorldConfig {
                 streetLights, naturalFeatures, waterBodies,
                 buildingDetail, roadWidthScale, v,
                 overtureBuildings, overtureSupplement,
-                timeEnabled, timeScale, baseYear, ohmEnabled);
+                timeEnabled, timeScale, baseYear, ohmEnabled, vidaBuildings);
     }
     public TerraWorldConfig withMicrosoftBuildings(boolean v) {
         return new TerraWorldConfig(buildings, roads,
@@ -400,7 +407,7 @@ public class TerraWorldConfig {
                 streetLights, naturalFeatures, waterBodies,
                 buildingDetail, roadWidthScale,
                 cleanupArtifacts, v, overtureSupplement,
-                timeEnabled, timeScale, baseYear, ohmEnabled);
+                timeEnabled, timeScale, baseYear, ohmEnabled, vidaBuildings);
     }
     public TerraWorldConfig withOvertureSupplement(
             boolean v) {
@@ -409,7 +416,7 @@ public class TerraWorldConfig {
                 streetLights, naturalFeatures, waterBodies,
                 buildingDetail, roadWidthScale,
                 cleanupArtifacts, overtureBuildings, v,
-                timeEnabled, timeScale, baseYear, ohmEnabled);
+                timeEnabled, timeScale, baseYear, ohmEnabled, vidaBuildings);
     }
     public TerraWorldConfig withTimeEnabled(boolean v) {
         return new TerraWorldConfig(buildings, roads,
@@ -418,7 +425,7 @@ public class TerraWorldConfig {
                 buildingDetail, roadWidthScale,
                 cleanupArtifacts, overtureBuildings,
                 overtureSupplement, v, timeScale,
-                baseYear, ohmEnabled);
+                baseYear, ohmEnabled, vidaBuildings);
     }
     public TerraWorldConfig withTimeScale(int v) {
         return new TerraWorldConfig(buildings, roads,
@@ -427,7 +434,7 @@ public class TerraWorldConfig {
                 buildingDetail, roadWidthScale,
                 cleanupArtifacts, overtureBuildings,
                 overtureSupplement, timeEnabled, v,
-                baseYear, ohmEnabled);
+                baseYear, ohmEnabled, vidaBuildings);
     }
     public TerraWorldConfig withBaseYear(int v) {
         return new TerraWorldConfig(buildings, roads,
@@ -436,7 +443,7 @@ public class TerraWorldConfig {
                 buildingDetail, roadWidthScale,
                 cleanupArtifacts, overtureBuildings,
                 overtureSupplement, timeEnabled, timeScale,
-                v, ohmEnabled);
+                v, ohmEnabled, vidaBuildings);
     }
     public TerraWorldConfig withOhmEnabled(boolean v) {
         return new TerraWorldConfig(buildings, roads,
@@ -445,7 +452,7 @@ public class TerraWorldConfig {
                 buildingDetail, roadWidthScale,
                 cleanupArtifacts, overtureBuildings,
                 overtureSupplement, timeEnabled, timeScale,
-                baseYear, v);
+                baseYear, v, vidaBuildings);
     }
 
     // ── UTILITY ───────────────────────────────────────────────

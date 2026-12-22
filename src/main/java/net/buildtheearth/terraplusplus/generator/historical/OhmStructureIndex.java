@@ -454,7 +454,7 @@ public class OhmStructureIndex {
                  SAND, ROCK, TREE_ROW,
                  TREE, RUNWAY,
                  APRON          -> config.landuse;
-            case BIOME_AREA -> false;
+            case BURIED_WATERWAY, SURFACE_CONTEXT, BIOME_AREA -> false;
             case STREET_LAMP,
                  PYLON,
                  NODE_FEATURE   -> config.streetLights;

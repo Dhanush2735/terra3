@@ -1,8 +1,0 @@
--encoding
-UTF-8
--proc:none
--d
-/tmp/chk_x
--sourcepath
-src/main/java
-/tmp/idx_after.java

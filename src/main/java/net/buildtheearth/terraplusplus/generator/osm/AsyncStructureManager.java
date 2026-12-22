@@ -498,6 +498,7 @@ public class AsyncStructureManager {
                             vbShifted.add(b.shifted(vShift.dLat, vShift.dLon));
                         vb = vbShifted;
                         for (SourceCooperativeIndex.VidaBuilding b : vb) {
+                            if(osmIndex.reserved(b))continue;
                             if (config.timeEnabled) {
                                 int start = StructureDateEstimator.estimate(
                                         b.centerLat, b.centerLon,
@@ -550,6 +551,7 @@ public class AsyncStructureManager {
                         task.overtureResult.buildings) {
                     MicrosoftIndex.MicrosoftBuilding ob =
                             raw.shifted(mShift.dLat, mShift.dLon);
+                    if(osmIndex.reserved(ob))continue;
                     if (config.timeEnabled) {
                         int start = StructureDateEstimator.estimate(
                                 ob.centerLat, ob.centerLon,
@@ -793,6 +795,7 @@ public class AsyncStructureManager {
         copy.underground = s.underground;
         copy.buildingPassage = s.buildingPassage;
         copy.hasValidLayerContext = s.hasValidLayerContext;
+        copy.studioLayerOverride = s.studioLayerOverride;
         copy.indoorUpperLevel = s.indoorUpperLevel;
         copy.tunnelShape = s.tunnelShape;
         copy.levelTag = s.levelTag;

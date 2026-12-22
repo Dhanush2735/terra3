@@ -433,6 +433,12 @@ public final class OsmLayerRules {
         return 1;
     }
 
+    /** A local Studio layer edit is an explicit placement instruction for that building. */
+    public static int studioBuildingLayer(int rawLayer,boolean explicitlyEdited) {
+        if(!explicitlyEdited||rawLayer<=0)return 0;
+        return Math.min(rawLayer,MAX_LAYER);
+    }
+
     /**
      * Effective downward stacking level in {@code [1, 5]} for a confirmed buried tunnel.
      */
