@@ -1,5 +1,7 @@
 # OSM tag groups for generator placement
 
+> **2026-12-22:** the owner asked for the old Terra3 underground code back, and it is back. Where this file names `UndergroundPlan` (basement bands, `min_level`/`max_level`, decimal depths), it describes the newer code that was taken out. See `CURRENT_HANDOFF.md`.
+
 Goal: group tags by meaning, so each group drives one placement decision.
 Scope: the 69 real OSM keys the generator reads (`src/main/java/.../generator/osm/`). The 38 `minecraft:*` and
 `namespace:*` entries are block names, not OSM tags, and are excluded. Keys found by a regex over string literals

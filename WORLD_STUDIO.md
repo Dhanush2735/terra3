@@ -1,3 +1,6 @@
+# 2026-12-22 — Below-ground view follows the old underground code
+The old underground code is back in the generator (see `CURRENT_HANDOFF.md`). The below-ground view takes the depths of paths, tracks and stairs from that code. Rooms and platforms, which the generator does not build, show as thin grey outlines and can still be edited. Basement floors are not drawn. On flat test ground the view and the generated blocks agree for all 98 tunnels and 39 stairs at Rajiv Chowk, and for 160 of 162 tunnels and all 39 stairs at Bank (2026-12-23, `layer` before `level`). An edited `level` does not move a path that has a negative `layer`. Not yet opened in the game.
+
 # V4.38 — Explicit building-layer overrides
 Right click now places/updates the spawn marker and copies coordinates. Left click remains copy-only (and still invokes feature picking when Inspect ON); left-drag remains pan. Local `layer` tag edits affect BUILDING and BUILDING_PART preview floors as well as transport ways. In world generation, an explicitly Studio-edited building `layer` is now authoritative (layer 1 = +8 blocks) and takes precedence over automatic station-to-viaduct alignment; ordinary, unedited OSM building layer tags keep the conservative ground/physical-bridge policy. Tag edits refresh OSM geometry immediately and reset the positive-layer filter to All.
 

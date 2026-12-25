@@ -288,10 +288,14 @@ public final class TunnelGeometry {
         }
         placeSolidNoWater(w, botY, floor);
 
-        // Keep even wide box bores continuously open: never add a centre divider
-        // pier inside the mapped walkable/drivable cross-section.
+        // Wide twin-cell cut-and-cover boxes have central divider piers every 6 blocks
+        boolean centerPier = innerHW >= 5.5 && dist < 0.45 && Math.floorMod(axialBlock, 6) == 0;
         for (int y = botY + 1; y < topY; y++) {
-            carveAirPreserveRail(w, y);
+            if (centerPier) {
+                placeSolidNoWater(w, y, POLISHED_ANDESITE);
+            } else {
+                carveAirPreserveRail(w, y);
+            }
         }
     }
 
@@ -632,12 +636,13 @@ public final class TunnelGeometry {
         } else {
             tread = Math.floorMod(axialBlock, 2) == 0 ? SMOOTH_STONE : POLISHED_DIORITE;
         }
-        placeSolidNoWater(w, floorY, tread);
+        placeFloor(w, floorY, tread);
 
         int airTop = buried
             ? headTopY - 1
             : Math.min(maxY, Math.max(surfaceY + 3, floorY + STAIR_AIR_CLEARANCE));
         for (int y = floorY + 1; y <= airTop; y++) {
+            if (buried && y == airTop && isFloorOfPassageAbove(w, y)) break;
             carveAirPreserveRail(w, y);
         }
         if (buried && headTopY <= maxY) {
@@ -697,9 +702,10 @@ public final class TunnelGeometry {
         BlockState floor = escalator
             ? POLISHED_ANDESITE
             : (Math.floorMod(axialBlock, 2) == 0 ? POLISHED_DIORITE : SMOOTH_STONE);
-        placeSolidNoWater(w, floorY, floor);
+        placeFloor(w, floorY, floor);
 
         for (int y = floorY + 1; y < headTopY && y <= maxY; y++) {
+            if (y == headTopY - 1 && isFloorOfPassageAbove(w, y)) break;
             carveAirPreserveRail(w, y);
         }
         if (headTopY <= maxY) {
@@ -768,6 +774,26 @@ public final class TunnelGeometry {
         if (y < w.minY() || y > w.maxY()) return;
         if (w.isWater(y) || w.isOpenBore(y)) return;
         w.set(y, wallState);
+    }
+
+    /** True when {@code y} is solid and right below the open space of another passage in this column. */
+    private static boolean isFloorOfPassageAbove(ColumnWriter w, int y) {
+        return !w.isCarvedBore(y) && w.isCarvedBore(y + 1) && !w.get(y).isAir();
+    }
+
+    /**
+     * Floor of a stair or gallery. It may take the top block of the open space below it when three
+     * free blocks remain there: passages half a floor apart otherwise lose their floor to the
+     * headroom of the one below.
+     */
+    private static void placeFloor(ColumnWriter w, int y, BlockState state) {
+        if (y - 3 >= w.minY() && w.isCarvedBore(y) && !w.isCarvedBore(y + 1)
+                && w.isCarvedBore(y - 1) && w.isCarvedBore(y - 2) && w.isCarvedBore(y - 3)
+                && !w.isWater(y) && !w.get(y).is(Blocks.RAIL)) {
+            w.set(y, state);
+            return;
+        }
+        placeSolidNoWater(w, y, state);
     }
 
     private static void placeSolidNoWater(ColumnWriter w, int y, BlockState state) {

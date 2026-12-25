@@ -8,7 +8,8 @@ import net.buildtheearth.terraplusplus.config.*;
 public class StudioIntegrationCheck {
     static int n;
     static void check(boolean ok){if(!ok)throw new AssertionError(n);n++;}
-    static double band(JsonObject obj){var map=new HashMap<String,String>();obj.getAsJsonObject("tags").entrySet().forEach(e->map.put(e.getKey(),e.getValue().getAsString()));return UndergroundRoute.band(map);}
+    /** Depth number the tunnel rules give a way with these tags. */
+    static int depth(JsonObject obj){var t=obj.getAsJsonObject("tags");return OsmLayerRules.effectiveTunnelLevel(OsmLayerRules.parseLayer(t.get("layer").getAsString()),t.get("level").getAsString());}
     public static void main(String[] args)throws Exception{
         var draft=new WayEdits();draft.read(Path.of("tools/studio_html_v4_fixture.json"));check(draft.ids().size()==2);
         var codec=WorldWayPatch.CODEC;var ops=JsonOps.INSTANCE;
@@ -16,8 +17,8 @@ public class StudioIntegrationCheck {
         String raw="{\"type\":\"way\",\"id\":660097256,\"tags\":{\"layer\":\"-4\",\"level\":\"-1\",\"highway\":\"footway\"}}";
         for(int i=0;i<2;i++){
             var source=JsonParser.parseString(raw).getAsJsonObject();var changed=patch.apply(source);
-            check(changed!=source);check(band(changed)==2);check(UndergroundPlan.floor(275,band(changed))==255);
-            check(WorldWayPatch.EMPTY.apply(source)==source);check(band(source)==4);check(source.toString().equals(raw));
+            check(changed!=source);check(depth(changed)==2);
+            check(WorldWayPatch.EMPTY.apply(source)==source);check(depth(source)==4);check(source.toString().equals(raw));
             source.getAsJsonObject("tags").addProperty("layer","-3");
             var partial=patch.apply(source);
             check(partial!=source);

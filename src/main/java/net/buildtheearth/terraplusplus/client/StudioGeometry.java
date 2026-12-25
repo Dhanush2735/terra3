@@ -18,44 +18,21 @@ final class StudioGeometry {
     StudioGeometry(StudioCamera camera,List<OsmStructure> list){
         rows=list;refresh(camera,new StudioEdits());
     }
-    private static java.awt.geom.Area outline(OsmStructure host){
-        var path=new java.awt.geom.Path2D.Double(java.awt.geom.Path2D.WIND_EVEN_ODD);
-        path.moveTo(host.nodes[0].lon,host.nodes[0].lat);
-        for(int j=1;j<host.nodes.length;j++)path.lineTo(host.nodes[j].lon,host.nodes[j].lat);
-        path.closePath();
-        if(host.innerRings!=null)for(var ring:host.innerRings)if(ring!=null&&ring.length>=3){
-            path.moveTo(ring[0].lon,ring[0].lat);
-            for(int j=1;j<ring.length;j++)path.lineTo(ring[j].lon,ring[j].lat);path.closePath();
-        }
-        return new java.awt.geom.Area(path);
-    }
-    private double routeBand(OsmStructure s,Map<String,String> tags,Map<OsmStructure,java.awt.geom.Area> hosts){
-        double band=StudioDepth.band(tags),mapped=StudioDepth.mapped(tags);
-        if(band<=0||mapped<=0||band==mapped)return band;
-        double[] lat=new double[s.nodes.length],lon=new double[s.nodes.length];
-        for(int i=0;i<lat.length;i++){lat[i]=s.nodes[i].lat;lon[i]=s.nodes[i].lon;}
-        for(var b:rows){
-            if(!b.isArea||b.nodes.length<3||b.minLat>s.minLat||b.minLon>s.minLon||b.maxLat<s.maxLat||b.maxLon<s.maxLon)continue;
-            if(!b.type.name().equals("BUILDING")&&!b.type.name().equals("BUILDING_PART"))continue;
-            if(StudioDepth.inside(s.type.name(),tags,b.subType,lat,lon,hosts.computeIfAbsent(b,StudioGeometry::outline)))return mapped;
-        }
-        return band;
-    }
     private static double base(Shape s,StudioCamera c){return s.building?c.foundation(s.points,s.buried):0;}
     private static double bottom(Shape s,StudioCamera c,StudioCamera.XY p,double base){
         return c.depth(s.floor)+(s.building&&s.buried?base:c.relief(p));
     }
     private static double elevation(Shape s,StudioCamera c,StudioCamera.XY p,double base){return s.building?base:c.relief(p);}
     void refresh(StudioCamera camera,StudioEdits edits){
-        selected=null;shapes.clear();var hosts=new IdentityHashMap<OsmStructure,java.awt.geom.Area>();
+        selected=null;shapes.clear();var below=StudioDepth.below(rows,edits);
         for(var s:rows){
             if(s.nodes.length<2)continue;
             int color=switch(s.type){
-                case BUILDING,BUILDING_PART -> s.underground?0xFFC899FF:0xFF58D99D;
+                case BUILDING,BUILDING_PART -> 0xFF58D99D;
                 case RAILWAY,PLATFORM -> 0xFFFFBB58;
                 case ROAD,BRIDGE -> 0xFFB9BEB5;
                 case FOOTWAY,CYCLEWAY -> "steps".equals(s.subType)?0xFFFF83B1:0xFF79BAD1;
-                case BURIED_WATERWAY -> 0xFF478CFF;
+                case CANAL_TUNNEL -> 0xFF478CFF;
                 case GARDEN,PARK -> 0xFF376C51;
                 case FOREST -> 0xFF285440;
                 case FARMLAND,MEADOW -> 0xFF516D49;
@@ -75,20 +52,21 @@ final class StudioGeometry {
             boolean modified="way".equals(s.osmElementType)&&edits.modified(s.osmId);
             boolean valid=modified&&edits.matches(s.osmId,base);
             var tags=valid?edits.resolve(s.osmId,base):base;
-            double[] rooms=building?StudioDepth.rooms(tags):new double[0];
-            boolean route=switch(s.type){case ROAD,RAILWAY,FOOTWAY,CYCLEWAY,PLATFORM,BURIED_WATERWAY -> true;default -> false;};
-            double band=building?(rooms.length>0?rooms[0]:0):route?routeBand(s,tags,hosts):s.underground?1:0;
-            boolean buried=band>0;
-            double floor=buried?StudioDepth.floor(band):StudioStyle.elevated(s.type.name(),tags,valid&&!tags.containsKey("layer")&&base.containsKey("layer")?0:s.layer);
+            var run=below.get(s);
+            boolean buried=run!=null;
+            // Rooms and platforms below ground are not built: keep a thin outline so their tags can still be edited.
+            boolean outline=buried&&!run.built();
+            if(outline)color=0xFF7F8C94;
+            double floor=buried?Math.min(run.start(),run.end()):StudioStyle.elevated(s.type.name(),tags,valid&&!tags.containsKey("layer")&&base.containsKey("layer")?0:s.layer);
             if(floor>0)color=0xFFFFD477;
             double levels=number(tags.get("building:levels"));
             boolean changedHeight=valid&&(!Objects.equals(tags.get("height"),base.get("height"))||!Objects.equals(tags.get("building:levels"),base.get("building:levels")));
-            double h=!building?0:buried?5:StudioStyle.buildingHeight(tags.get("height"),levels,s.height,s.levels,
+            double h=!building||buried?0:StudioStyle.buildingHeight(tags.get("height"),levels,s.height,s.levels,
                     s.roofHeight,s.subType,s.roofShape,changedHeight);
             if(modified)color=!valid?0xFFFFCC55:edits.excluded(s.osmId)?0xFFFF7766:0xFFED98FF;
             StudioRoof mesh=null;
-            double width=StudioStyle.width(s.type.name(),s.subType,s.explicitWidth);
-            if((building||s.isArea&&(floor>0||width==0||s.type.name().equals("PLATFORM")))&&points.length>=3){
+            double width=outline?0:StudioStyle.width(s.type.name(),s.subType,s.explicitWidth);
+            if(!outline&&(building||s.isArea&&(floor>0||width==0||s.type.name().equals("PLATFORM")))&&points.length>=3){
                 var rings=new ArrayList<StudioCamera.XY[]>();rings.add(points);
                 if(s.innerRings!=null)for(var ring:s.innerRings){
                     if(ring==null||ring.length<3)continue;
@@ -99,13 +77,9 @@ final class StudioGeometry {
                 mesh=new StudioRoof(rings);
             }
             var bounds=StudioBounds.of(points);
-            var passage=buried&&route&&mesh==null&&points.length>1&&width>0?
-                StudioPassage.make(points,width,floor,s.type.name(),tags):null;
+            var passage=buried&&mesh==null&&points.length>1&&width>0?
+                StudioPassage.make(points,width,run.start(),run.end(),s.type.name()):null;
             shapes.add(new Shape(s,points,color,buried,floor,h,building,width,mesh,bounds,passage));
-            if(building){
-                double[] bands=buried?rooms:StudioDepth.basements(tags);
-                for(int k=buried?1:0;k<bands.length;k++)shapes.add(new Shape(s,points,modified?color:0xFFC899FF,true,StudioDepth.floor(bands[k]),5,true,width,mesh,bounds,null));
-            }
         }
         shapes.sort(Comparator.comparingDouble(a->Math.max(0,a.floor)));
     }

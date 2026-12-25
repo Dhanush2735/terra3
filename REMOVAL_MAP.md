@@ -1,5 +1,7 @@
 # Removal map: underground handling for Buildings, Roads and paths, Rail, Waterways
 
+> **2026-12-22:** the owner asked for the old Terra3 underground code back, and it is back. Most of what this log lists as removed is in the project again. The station hall (`UndergroundHallGeometry.java`) is not, because the old version did not have it. `SurfaceCovers.java` is gone. See `CURRENT_HANDOFF.md`.
+
 Scope (user, confirmed): remove underground handling only. Surface features for these four
 categories stay. Delete whole files: `TunnelGeometry.java`, `UndergroundHallGeometry.java`.
 Remove underground branches in `OsmStructureGenerator.java`, `OsmStructureIndex.java`,

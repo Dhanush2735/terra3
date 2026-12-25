@@ -724,6 +724,19 @@ public class TestTunnelAndSubwaySystem {
         return new OsmNode((-zMeters) / 111320.0, xMeters / 111320.0);
     }
 
+    /** Buried path or stair whose depth comes from {@code level} alone. */
+    private static OsmStructure buriedWay(long id, String kind, String level, TunnelShape shape, OsmNode... nodes) {
+        OsmStructure s = new OsmStructure(
+            StructureType.FOOTWAY, kind, null, nodes,
+            false, id, "stone", 0, 0, null, null, "paving_stones", 1, false,
+            0, 0, 0, null, null, false, 0, 0, false, false,
+            OsmStructureIndex.BridgeStructure.BEAM);
+        s.underground = true;
+        s.levelTag = level;
+        s.tunnelShape = shape;
+        return s;
+    }
+
     private static boolean hasFourAirAbove(TestWorld w, int x, int stepY, int z) {
         return w.get(x, stepY + 1, z).isAir()
             && w.get(x, stepY + 2, z).isAir()
@@ -848,7 +861,7 @@ public class TestTunnelAndSubwaySystem {
             StructureType.FOOTWAY, "steps", "Lower Transfer",
             new OsmNode[]{geoOf(2, 8), geoOf(12, 8)},
             false, 9003L, null, 0, 0, null, null, null, 1, false,
-            0, 0, 0, null, null, false, 0, -2, true, false,
+            0, 0, 0, null, null, false, 0, 0, true, false,
             OsmStructureIndex.BridgeStructure.BEAM);
         interBasement.underground = true;
         interBasement.tunnelShape = TunnelShape.SUBWAY_STAIRS;
@@ -1096,7 +1109,7 @@ public class TestTunnelAndSubwaySystem {
             StructureType.FOOTWAY, "footway", "Mezzanine -2.5",
             new OsmNode[]{geoOf(1, 12), geoOf(1, 24)},
             false, 9103L, "stone", 0, 0, null, null, "paving_stones", 1, false,
-            0, 0, 0, null, null, false, 0, -2, false, false,
+            0, 0, 0, null, null, false, 0, 0, false, false,
             OsmStructureIndex.BridgeStructure.BEAM);
         mezzanine25.underground = true;
         mezzanine25.levelTag = "-2.5";
@@ -1107,7 +1120,7 @@ public class TestTunnelAndSubwaySystem {
             StructureType.FOOTWAY, "steps", "Short 3m Transfer",
             new OsmNode[]{geoOf(1, 14), geoOf(4, 14)},
             false, 9104L, "stone", 0, 0, null, null, "paving_stones", 1, false,
-            0, 0, 0, null, null, false, 0, -2, false, false,
+            0, 0, 0, null, null, false, 0, 0, false, false,
             OsmStructureIndex.BridgeStructure.BEAM);
         shortTransfer.underground = true;
         shortTransfer.levelTag = "-2.5;-1";
@@ -1145,8 +1158,8 @@ public class TestTunnelAndSubwaySystem {
 
         // S9: Bank Station zero-flat SUBWAY_STAIRS edge cases:
         //     (a) parseLevelBounds("-2;-1-5") -> [-2.0, -1.5] while "-2-32" -> [-2.0, 32.0] and "-3--1" -> [-3.0, -1.0]
-        //     (b) deep station level=-6 RAILWAY platform sits at crown depth 48b (below level=-5 40b)
-        //     (c) untagged escalator connecting two equal-depth corridors (layer=-2) still climbs (never flat!)
+        //     (b) deep station track with layer=-5 and level=-6 follows its layer (crown depth 40b, not 48b)
+        //     (c) untagged escalator between two corridors of one depth (layer=-2) is a level passage: it follows their tags
         //     (d) 0.1-delta stair (level="-1.5;-1.4") produces >= 1 directional step
         double[] lbTypo = OsmLayerRules.parseLevelBounds("-2;-1-5");
         double[] lbRangePos = OsmLayerRules.parseLevelBounds("-2-32");
@@ -1200,7 +1213,7 @@ public class TestTunnelAndSubwaySystem {
             StructureType.FOOTWAY, "steps", "0.1-Level Stair",
             new OsmNode[]{geoOf(6, 13), geoOf(10, 13)},
             false, 9205L, "stone", 0, 0, null, null, "paving_stones", 1, false,
-            0, 0, 0, null, null, false, 0, -1, false, false,
+            0, 0, 0, null, null, false, 0, 0, false, false,
             OsmStructureIndex.BridgeStructure.BEAM);
         microStair.underground = true;
         microStair.levelTag = "-1.5;-1.4";
@@ -1212,8 +1225,8 @@ public class TestTunnelAndSubwaySystem {
         genDeep.generateStructuresFromList(null, new TestChunk(0, 0, wDeep), deepList);
         genDeep.generateStructuresFromList(null, new TestChunk(1, 0, wDeep), deepList);
 
-        // Northern Line Platform 9 (layer=-5, level=-6): effLvl=6 -> crown=48b (Y=22), botY=17, gravel=18, rail=19!
-        boolean deepRailAt19 = wDeep.get(12, 19, 8).is(Blocks.RAIL);
+        // Northern Line Platform 9 (layer=-5, level=-6): layer comes first -> crown=40b (Y=30), botY=25, gravel=26, rail=27
+        boolean deepRailAt27 = wDeep.get(12, 27, 8).is(Blocks.RAIL);
         int eqEscStairCount = 0;
         for (int x = 6; x <= 18; x++) {
             for (int y = 48; y <= 62; y++) {
@@ -1226,9 +1239,9 @@ public class TestTunnelAndSubwaySystem {
                 if (wDeep.get(x, y, 13).is(Blocks.SMOOTH_QUARTZ_STAIRS)) microStairCount++;
             }
         }
-        check("S9 Bank Station edge cases: '-2;-1-5' typo parsed, level=-6 subway rail at Y=19 (depth 48b), equal-corridor escalator & 0.1-delta stair both climb (zero flat stairs)",
-            parseTypoOk && deepRailAt19 && eqEscStairCount >= 4 && microStairCount >= 1,
-            "parseTypoOk=" + parseTypoOk + " deepRailAt19=" + deepRailAt19
+        check("S9 Bank Station edge cases: '-2;-1-5' typo parsed, layer=-5 beats level=-6 (rail at Y=27), equal-corridor escalator is level, 0.1-delta stair climbs",
+            parseTypoOk && deepRailAt27 && eqEscStairCount == 0 && microStairCount >= 1,
+            "parseTypoOk=" + parseTypoOk + " deepRailAt27=" + deepRailAt27
                 + " eqEscStairCount=" + eqEscStairCount + " microStairCount=" + microStairCount);
 
         // S10: Escalator & rail bore protection — shallower crossing stairs NEVER overwrite deeper
@@ -1374,7 +1387,7 @@ public class TestTunnelAndSubwaySystem {
             StructureType.RAILWAY, "subway", "Northern Line Over Aquifer",
             new OsmNode[]{geoOf(2, 8), geoOf(29, 8)},
             false, 9501L, null, 0, 0, null, null, null, 1, false,
-            0, 0, 0, null, null, false, 0, -5, true, false,
+            0, 0, 0, null, null, false, 0, -6, true, false,
             OsmStructureIndex.BridgeStructure.BEAM);
         bankNorthernLine.tunnelShape = TunnelShape.SUBWAY_TUBE;
         bankNorthernLine.levelTag = "-6";
@@ -2988,6 +3001,37 @@ public class TestTunnelAndSubwaySystem {
             check("S43 Live Async Placement Sort: BUILDING -> podium BUILDING_PART -> tower BUILDING_PART -> PARK -> fountain TOWER -> NODE_FEATURE",
                 correctAsyncOrder,
                 "order=" + asyncMix.stream().map(x -> x.osmId).toList());
+            // S44: a 22 m escalator with 19 blocks to climb (16 by its tags, 3 more where the street slopes) stays
+            // straight. A loop would leave its place on the map and cut through the passages around it.
+            TestWorld wEsc = new TestWorld();
+            wEsc.fillTerrain(-48, 47, 0, 15, (x, z) -> 70);
+            OsmStructure escLow = buriedWay(9601L, "footway", "-3.375", TunnelShape.PEDESTRIAN_SUBWAY, geoOf(-8, 8), geoOf(4, 8));
+            OsmStructure escTop = buriedWay(9602L, "footway", "-1", TunnelShape.PEDESTRIAN_SUBWAY, geoOf(26, 8), geoOf(38, 8));
+            OsmStructure esc22 = buriedWay(9603L, "steps", "-3.375;-1", TunnelShape.SUBWAY_STAIRS, geoOf(4, 8), geoOf(26, 8));
+            esc22.escalator = true;
+            OsmStructureGenerator genEsc = new OsmStructureGenerator(null, new FlatOrSlopedTdf((x, z) -> 70), TerraWorldConfig.DEFAULT);
+            for (int cx = -3; cx <= 2; cx++) {
+                genEsc.generateStructuresFromList(null, new TestChunk(cx, 0, wEsc), Arrays.asList(escLow, escTop, esc22));
+            }
+            boolean inItsPlace = true;
+            for (int x = -40; x <= 1; x++) {
+                for (int y = 46; y <= 66; y++) if (wEsc.get(x, y, 8).isAir()) inItsPlace = false;
+            }
+            boolean escWalk = canPlayerWalk3D(wEsc, -4, 39, 8, p -> p[0] == 34 && p[1] == 58 && p[2] == 8, -10, 40, 36, 64, 2, 14);
+            check("S44 22 m escalator with a 19-block climb stays straight between its two passages and can be walked",
+                inItsPlace && escWalk, "inItsPlace=" + inItsPlace + " walk=" + escWalk);
+
+            // S45: stairs half a floor apart. The upper floor and three free blocks above the lower one stay, in either order.
+            boolean halfFloor = true;
+            for (int first = 0; first < 2; first++) {
+                GridColumn col = new GridColumn(90, 90);
+                for (int n = 0; n < 2; n++) {
+                    TunnelGeometry.placeSubwayStairsColumn(col, 0.0, 1.3, 0, 90, (first + n) % 2 == 0 ? 50 : 54, false);
+                }
+                halfFloor &= !col.get(50).isAir() && !col.get(54).isAir();
+                for (int y : new int[]{51, 52, 53, 55, 56, 57, 58}) halfFloor &= col.get(y).isAir();
+            }
+            check("S45 Stairs half a floor apart: headroom never removes the floor of the passage above", halfFloor, "");
         } catch (Exception e) {
             e.printStackTrace();
             check("Part 2 suite ran without unexpected exception", false, e.toString());

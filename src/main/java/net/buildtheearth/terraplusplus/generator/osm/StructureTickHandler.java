@@ -462,9 +462,9 @@ public class StructureTickHandler {
                 if(entry.placement==null || entry.placementYear!=year){
                     var all=new ArrayList<>(TerraChunkGenerator.deduplicateStructures(entry.structures));
                     all.removeIf(s->(config.timeEnabled && !s.isVisibleAt(year))
-                            || (!isEnabled(s.type,config) && s.type!=OsmStructureIndex.StructureType.SURFACE_CONTEXT));
+                            || !isEnabled(s.type,config));
                     entry.placement=new PlacementWindow<>(all,structureGen::sortStructuresForPlacement);
-                    entry.routeBatch=new OsmStructureGenerator.RouteBatch();
+                    entry.bridges=null;
                     entry.placementYear=year;
                     entry.nextStructureIndex=0;
                 }
@@ -1060,11 +1060,20 @@ public class StructureTickHandler {
             localStructures.add(structure);
         }
         if (localStructures.isEmpty()) return 0;
-        // A platform and its hall may be hundreds of entries apart. Keep their
-        // floor details until the hall pass, but finalize lights per write batch.
-        var routeBatch=entry.routeBatch;
-        var context=entry.placement.context();
+        // Connected tunnels, stairs and building parts may be hundreds of entries
+        // apart, so those columns see the complete list. Only the writes are sliced.
+        var context=structureGen.split(entry.placement.context());
+        var nearby=structureGen.split(localStructures);
+        // Bridges, ramps and the streets under them must know the whole list as well.
+        if (config.bridges && entry.bridges == null)
+            entry.bridges = structureGen.bridgesOf(cx, cz, entry.placement.context());
+        if (entry.bridges != null)
+            for (var lists : List.of(context, nearby)) {
+                lists.roads.removeIf(entry.bridges::owns);
+                lists.railways.removeIf(entry.bridges::owns);
+            }
 
+        structureGen.useBridges(entry.bridges);
         structureGen.beginAttributionCapture();
         try {
             int cellCount = 0;
@@ -1074,7 +1083,7 @@ public class StructureTickHandler {
                     double lat = geoLat[lx][lz];
                     double lon = geoLon[lx][lz];
                     int sy = surfaceYs[lx][lz];
-                    boolean buriedColumnDone = false;
+                    boolean buriedColumnDone = false, bridgeColumnDone = false;
 
                     for (OsmStructureIndex.OsmStructure s
                             : localStructures) {
@@ -1091,18 +1100,26 @@ public class StructureTickHandler {
                             || lon < s.minLon-m
                             || lon > s.maxLon+m)
                             continue;
-                        boolean isBuried = s.tunnel || s.underground;
-                        if (isBuried && !OsmStructureGenerator.isBuriedRoute(s) && s.type!=OsmStructureIndex.StructureType.BUILDING && s.type!=OsmStructureIndex.StructureType.BUILDING_PART
-                                && !OsmStructureGenerator.isBuriedBarrierFeature(s)) {
+                        // One pass builds every tunnel in the column. A buried room,
+                        // platform or wall is not built and must not use up that pass.
+                        if (s.type == OsmStructureIndex.StructureType.BRIDGE) {
+                            if (bridgeColumnDone) continue;
+                            bridgeColumnDone = true;
+                        }
+                        boolean isBuried = OsmStructureGenerator.isTunnelWay(s);
+                        if (isBuried) {
                             if (buriedColumnDone) continue;
                             buriedColumnDone = true;
                         }
+                        boolean wholeList = isBuried || OsmStructureGenerator.isStepsWay(s)
+                            || s.type == OsmStructureIndex.StructureType.BUILDING
+                            || s.type == OsmStructureIndex.StructureType.BUILDING_PART;
                         BlockState before =
                             chunk.getBlockState(
                                 pos.set(cx+lx, sy, cz+lz));
                         structureGen.placeSingleBlock(
                             chunk, pos, cx+lx, cz+lz, sy,
-                            s, lat, lon, (isBuried || s.type==OsmStructureIndex.StructureType.BUILDING || s.type==OsmStructureIndex.StructureType.BUILDING_PART) ? context : localStructures, routeBatch);
+                            s, lat, lon, wholeList ? context : nearby);
                         BlockState after =
                             chunk.getBlockState(
                                 pos.set(cx+lx, sy, cz+lz));
@@ -1125,12 +1142,11 @@ public class StructureTickHandler {
             }
             if (isChunkStillValid(level, chunk)) {
                 structureGen.enforceChunkInvariants(chunk, pos, cx, cz, surfaceYs, valid);
-                structureGen.repairBuriedRoutesInChunk(chunk,pos,cx,cz,surfaceYs,geoLat,geoLon,valid,context,routeBatch);
-                structureGen.finishUndergroundLighting(chunk,routeBatch);
             } else return -1;
             return blocksPlaced;
         } finally {
             structureGen.commitAttributionCapture(level, chunk.getPos(), false);
+            structureGen.useBridges(null);
         }
     }
 
@@ -1148,6 +1164,7 @@ public class StructureTickHandler {
                  PLATFORM     -> cfg.railways;
             case BRIDGE,
                  PIER         -> cfg.bridges;
+            case CANAL_TUNNEL -> cfg.roads || cfg.railways || cfg.bridges;
             case WALL,
                  FENCE,
                  BARRIER      -> cfg.walls;
@@ -1161,8 +1178,8 @@ public class StructureTickHandler {
                  PARKING,
                  SAND, ROCK,
                  TREE_ROW, TREE,
-                 RUNWAY, APRON, BURIED_WATERWAY -> cfg.landuse;
-            case SURFACE_CONTEXT, BIOME_AREA   -> false; // Terrain-only metadata, not a structure.
+                 RUNWAY, APRON -> cfg.landuse;
+            case BIOME_AREA   -> false; // Terrain-only metadata, not a structure.
             case STREET_LAMP,
                  PYLON,
                  NODE_FEATURE -> cfg.streetLights;

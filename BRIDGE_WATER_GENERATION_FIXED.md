@@ -1,3 +1,5 @@
+> **Replaced on 2026-12-24 by `BRIDGE_RULES.md`** for everything about bridges. Kept as history.
+
 # Over-water bridges/piers now generate
 
 ## The bug

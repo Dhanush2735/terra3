@@ -445,6 +445,7 @@ public class OhmStructureIndex {
             case RAILWAY,
                  PLATFORM       -> config.railways;
             case BRIDGE, PIER   -> config.bridges;
+            case CANAL_TUNNEL   -> config.roads || config.railways || config.bridges;
             case WALL, FENCE,
                  BARRIER        -> config.walls;
             case GARDEN, PARK,
@@ -454,7 +455,7 @@ public class OhmStructureIndex {
                  SAND, ROCK, TREE_ROW,
                  TREE, RUNWAY,
                  APRON          -> config.landuse;
-            case BURIED_WATERWAY, SURFACE_CONTEXT, BIOME_AREA -> false;
+            case BIOME_AREA -> false;
             case STREET_LAMP,
                  PYLON,
                  NODE_FEATURE   -> config.streetLights;
@@ -732,7 +733,9 @@ public class OhmStructureIndex {
         boolean surfacePassage =
             OsmLayerRules.isSurfacePassage(
                 tunnelTag, coveredTag, locationTag);
-        boolean tunnel = false;
+        boolean tunnel = OsmLayerRules.isBuriedWay(
+            tunnelTag, coveredTag, locationTag,
+            indoorTag, levelTag, layer);
 
         String br = getTag(tags, "bridge");
         String brStructTag = getTag(tags, "bridge:structure");
@@ -839,6 +842,17 @@ public class OhmStructureIndex {
                     isRailBridge = true;
                     tunnel = false;
                     surfacePassage = false;
+                } else if (OsmLayerRules.isBuriedSubway(
+                        isSubway, false, tunnelTag,
+                        coveredTag, locationTag,
+                        indoorTag, levelTag, cuttingTag,
+                        embankmentTag, layer)) {
+                    if (layer >= 0
+                            && OsmLayerRules
+                                .deepestUndergroundLevel(
+                                    levelTag) == 0)
+                        layer = -1;
+                    tunnel = true;
                 }
             }
         }
@@ -1105,8 +1119,21 @@ public class OhmStructureIndex {
                 hs.replaceAll("[^0-9.]", ""));
         } catch (NumberFormatException ignored) {}
 
-        // Underground handling removed for buildings, roads, rail, and waterways.
-        boolean effectiveTunnel = false;
+        boolean subwayStairs =
+            type == OsmStructureIndex.StructureType.FOOTWAY
+            && OsmLayerRules.isSubwayStairs(
+                subType, tunnelTag, coveredTag,
+                locationTag, indoorTag, levelTag, layer);
+
+        boolean effectiveTunnel =
+            ((type == OsmStructureIndex.StructureType.ROAD
+                || type == OsmStructureIndex.StructureType.FOOTWAY
+                || type == OsmStructureIndex.StructureType.CYCLEWAY
+                || type == OsmStructureIndex.StructureType.RAILWAY
+                || type == OsmStructureIndex.StructureType.RUNWAY
+                || type == OsmStructureIndex.StructureType.CANAL_TUNNEL)
+                && tunnel)
+            || subwayStairs;
 
         double approxLenM = 0.0;
         for (int ni = 0; ni < nodeList.size() - 1; ni++) {
@@ -1161,16 +1188,21 @@ public class OhmStructureIndex {
                 subType, indoorTag, levelTag);
         if (type == OsmStructureIndex.StructureType.BUILDING
                 || type == OsmStructureIndex.StructureType.BUILDING_PART) {
-            parsed.underground = false;
+            parsed.underground = OsmLayerRules
+                .isUndergroundBuilding(
+                    subType, locationTag, tunnelTag,
+                    indoorTag, levelTag, rawExplicitLevels);
         } else if (type == OsmStructureIndex.StructureType.ROAD
                 || type == OsmStructureIndex.StructureType.FOOTWAY
                 || type == OsmStructureIndex.StructureType.CYCLEWAY
                 || type == OsmStructureIndex.StructureType.RAILWAY
-                || type == OsmStructureIndex.StructureType.RUNWAY) {
-            parsed.underground = false;
-            parsed.buildingPassage = surfacePassage;
-        } else if (type == OsmStructureIndex.StructureType.PLATFORM) {
-            parsed.underground = false;
+                || type == OsmStructureIndex.StructureType.RUNWAY
+                || type == OsmStructureIndex.StructureType.CANAL_TUNNEL) {
+            parsed.underground = effectiveTunnel
+                || OsmLayerRules.isUndergroundLocation(
+                    locationTag);
+            parsed.buildingPassage = !parsed.underground
+                && surfacePassage;
         } else if (type != OsmStructureIndex.StructureType.BRIDGE) {
             parsed.underground = OsmLayerRules
                 .isUndergroundNonBuildingFeature(

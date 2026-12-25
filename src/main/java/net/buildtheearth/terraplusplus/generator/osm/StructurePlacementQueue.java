@@ -61,7 +61,7 @@ public class StructurePlacementQueue {
         public int nextStructureIndex;
         // Server tick thread only. Lifetime is one queued snapshot, not the world.
         PlacementWindow<OsmStructureIndex.OsmStructure> placement;
-        OsmStructureGenerator.RouteBatch routeBatch;
+        OsmBridgeBuilder.Chunk bridges;
         int placementYear;
 
         public PlacementEntry(int chunkX, int chunkZ,

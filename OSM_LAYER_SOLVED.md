@@ -1,3 +1,5 @@
+> **Replaced on 2026-12-24 by `BRIDGE_RULES.md`** for everything about bridges. Kept as history.
+
 # OSM `Key:layer` Solved (`2026-11-28`)
 
 Implements OpenStreetMap `layer=*` vertical ordering rules in Terra3 according to

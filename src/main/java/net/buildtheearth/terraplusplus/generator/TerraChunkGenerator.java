@@ -3352,6 +3352,35 @@ for (int lx = 0; lx < 16; lx++) {
                 }
             }
         }
+        // Protect already-cached OSM underground railway/subway/road/canal tunnels
+        try {
+            var idx = this.structureIndex;
+            if (idx != null && Double.isFinite(cLat) && Double.isFinite(cLon)
+                    && idx.areTilesLoaded(cLat, cLat, cLon, cLon)) {
+                var tile = idx.query(cLat, cLon);
+                if (tile != null && tile.valid && tile.structures != null) {
+                    var dfr = getDf();
+                    for (OsmStructureIndex.OsmStructure s : tile.structures) {
+                        if (!s.tunnel && !s.underground) continue;
+                        if (s.maxLat < cLat - 0.002 || s.minLat > cLat + 0.002
+                                || s.maxLon < cLon - 0.003 || s.minLon > cLon + 0.003) {
+                            continue;
+                        }
+                        for (int lx = 0; lx < 16; lx++) {
+                            for (int lz = 0; lz < 16; lz++) {
+                                if (prot[lx * 16 + lz]) continue;
+                                double[] g = dfr.toGeo(minX + lx, minZ + lz);
+                                if (g != null && Double.isFinite(g[0]) && Double.isFinite(g[1])
+                                        && s.distanceToLine(g[1], g[0]) <= 10.0) {
+                                    prot[lx * 16 + lz] = true;
+                                    any = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } catch (Exception ignored) {}
         return any ? prot : null;
     }
 

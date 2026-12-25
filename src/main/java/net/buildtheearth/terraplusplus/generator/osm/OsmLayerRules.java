@@ -24,7 +24,7 @@ import java.util.Set;
  *       &lt; {@code (man_made, building)} &lt; {@code (bridge, location=overground/overhead)}.</li>
  *   <li>Bridges ({@code bridge=*}) always stay elevated above ground/water (minimum effective bridge
  *       layer {@code 1}), even when untagged ({@code layer=0}) or mis-tagged ({@code layer=-1}).</li>
- *   <li>Buried tunnels stack downward by {@code effectiveTunnelLevel(layer, level)} ({@code 1..5})
+ *   <li>Buried tunnels stack downward by {@code effectiveTunnelLevel(layer, level)} ({@code 1..MAX_LAYER})
  *       with an 8-block vertical stride so every stacked pair preserves solid rock separation.</li>
  *   <li>{@code tunnel=building_passage}, {@code tunnel=avalanche_protector}, and {@code covered=yes}
  *       ways remain on the ground surface with their own architectural cross-sections.</li>
@@ -35,8 +35,9 @@ import java.util.Set;
  */
 public final class OsmLayerRules {
 
-    public static final int MIN_LAYER = -5;
-    public static final int MAX_LAYER = 5;
+    /** World Studio's own range. Only guards against typing errors in the map such as {@code layer=100}. */
+    public static final int MIN_LAYER = -12;
+    public static final int MAX_LAYER = 12;
 
     private static final Set<String> NON_EXISTENT_LIFECYCLE = Set.of(
         "no", "false", "0", "none",
@@ -60,7 +61,7 @@ public final class OsmLayerRules {
     // ── KEY:LAYER PARSING ─────────────────────────────────────
 
     /**
-     * Parses an OSM {@code layer=*} value and clamps it to {@code [-5, 5]}.
+     * Parses an OSM {@code layer=*} value and clamps it to {@code [MIN_LAYER, MAX_LAYER]}.
      * Accepts leading {@code +}, whitespace, semicolon/comma lists (first valid token),
      * and decimals (rounded away from zero so {@code 0.5 -> 1}, {@code -0.5 -> -1}).
      * Invalid or missing values return {@code 0}.
@@ -98,6 +99,15 @@ public final class OsmLayerRules {
 
     // ── KEY:LEVEL PARSING (OSM Wiki: Key:level) ───────────────
 
+    /**
+     * Level bounds used for depth decisions. When {@code layer <= -1} the outdoor
+     * {@code layer} is the depth source, so {@code level=*} is ignored here
+     * (layer wins over level). Otherwise behaves like {@link #parseLevelBounds(String)}.
+     */
+    public static double[] levelBoundsForDepth(int layer, String levelRaw) {
+        if (layer <= -1) return null;
+        return parseLevelBounds(levelRaw);
+    }
 
     /**
      * Parses an OSM {@code level=*} string into {@code [minLevel, maxLevel]}, or {@code null}
@@ -186,6 +196,14 @@ public final class OsmLayerRules {
         return b != null && b[1] < 0.0;
     }
 
+    /**
+     * True when {@code level=*} spans from an underground basement ({@code < 0}) up to or above
+     * ground level ({@code >= 0}), e.g. {@code level=-1;0} on a subway entrance staircase.
+     */
+    public static boolean spansGroundToUnderground(String levelRaw) {
+        double[] b = parseLevelBounds(levelRaw);
+        return b != null && b[0] < 0.0 && b[1] >= 0.0;
+    }
 
     /**
      * True when {@code level=*} spans across at least half a floor ({@code maxLevel - minLevel >= 0.45},
@@ -262,7 +280,7 @@ public final class OsmLayerRules {
     }
 
     /**
-     * Returns the deepest positive underground level index in {@code [1, 5]} implied by a negative
+     * Returns the deepest positive underground level index in {@code [1, MAX_LAYER]} implied by a negative
      * {@code level=*} tag ({@code -0.8 -> 1}, {@code -1 -> 1}, {@code -2 -> 2}, {@code -3 -> 3}),
      * or {@code 0} if {@code level=*} has no negative component.
      */
@@ -363,22 +381,123 @@ public final class OsmLayerRules {
      * True when a linear way is genuinely buried underground.
      * Bare {@code layer < 0} WITHOUT {@code tunnel=*}, {@code location=underground},
      * negative {@code level=*}, or {@code indoor=*} is NOT treated as underground per the OSM Wiki.
+     * {@code layer} comes before {@code level}: a positive layer keeps a way above ground whatever its level says.
      */
     public static boolean isBuriedWay(
             String tunnelTag, String coveredTag, String locationTag,
             String indoorTag, String levelTag, int layer) {
         if (isUndergroundLocation(locationTag)) return true;
-        if (isPurelySubterraneanLevel(levelTag)) return true;
+        if (layer <= 0 && isPurelySubterraneanLevel(levelTag)) return true;
         if (isSurfacePassage(tunnelTag, coveredTag, locationTag)) return false;
         if (isActiveTunnelTag(tunnelTag)) return true;
         return isActiveIndoorTag(indoorTag) && layer < 0;
     }
 
+    /**
+     * True when {@code highway=steps} is an underground/portal subway staircase
+     * (either buried underground or spanning {@code level=-1;0} from basement to street).
+     */
+    public static boolean isSubwayStairs(
+            String highwaySubType,
+            String tunnelTag, String coveredTag, String locationTag,
+            String indoorTag, String levelTag, int layer) {
+        if (highwaySubType == null || !"steps".equalsIgnoreCase(highwaySubType.trim())) {
+            return false;
+        }
+        if (layer <= 0 && spansGroundToUnderground(levelTag)) return true;
+        return isBuriedWay(tunnelTag, coveredTag, locationTag, indoorTag, levelTag, layer);
+    }
 
+    /**
+     * Subway rule: {@code railway=subway} (or {@code subway=yes}) when not on a bridge,
+     * not in an open cutting/embankment, and not explicitly {@code tunnel=no} or {@code location=surface}.
+     */
+    public static boolean isBuriedSubway(
+            boolean isSubway, boolean isBridge,
+            String tunnelTag, String coveredTag, String locationTag,
+            String indoorTag, String cuttingTag, String embankmentTag,
+            int layer) {
+        return isBuriedSubway(isSubway, isBridge, tunnelTag, coveredTag,
+                locationTag, indoorTag, null, cuttingTag, embankmentTag, layer);
+    }
 
+    public static boolean isBuriedSubway(
+            boolean isSubway, boolean isBridge,
+            String tunnelTag, String coveredTag, String locationTag,
+            String indoorTag, String levelTag, String cuttingTag, String embankmentTag,
+            int layer) {
+        if (!isSubway || isBridge) return false;
+        if (tunnelTag != null && "no".equalsIgnoreCase(tunnelTag.trim())) return false;
+        if (locationTag != null) {
+            String loc = locationTag.trim().toLowerCase();
+            if ("surface".equals(loc) || "overground".equals(loc) || "overhead".equals(loc)) {
+                return false;
+            }
+        }
+        if (cuttingTag != null && !NON_EXISTENT_LIFECYCLE.contains(cuttingTag.trim().toLowerCase())) {
+            return false;
+        }
+        if (embankmentTag != null && !NON_EXISTENT_LIFECYCLE.contains(embankmentTag.trim().toLowerCase())) {
+            return false;
+        }
+        if (isBuriedWay(tunnelTag, coveredTag, locationTag, indoorTag, levelTag, layer)) return true;
+        return layer <= 0;
+    }
 
+    /**
+     * Backward-compatible 3-arg overload.
+     */
+    /**
+     * True when a building is fully underground by its level tags:
+     * {@code building:levels=0} (no floors above ground) together with
+     * {@code building:levels:underground=N} where N &gt;= 1 (OSM wiki, Key:building:levels).
+     * Example: station hall way/relation 1158884368 (levels=0, levels:underground=2).
+     */
+    public static boolean isFullyUndergroundByLevelTags(
+            String levelsRaw, String undergroundLevelsRaw) {
+        if (levelsRaw == null || undergroundLevelsRaw == null) return false;
+        try {
+            int above = Integer.parseInt(levelsRaw.trim());
+            int below = Integer.parseInt(undergroundLevelsRaw.trim());
+            return above == 0 && below >= 1;
+        } catch (NumberFormatException e) {
+            return false;
+        }
+    }
 
+    public static boolean isUndergroundBuilding(
+            String buildingSubType, String locationTag, String tunnelTag) {
+        return isUndergroundBuilding(buildingSubType, locationTag, tunnelTag, null, null, 0);
+    }
 
+    /**
+     * True ONLY when a building or building:part is genuinely subterranean:
+     * <ul>
+     *   <li>{@code location=underground} / {@code location=underwater},</li>
+     *   <li>{@code building=underground} / {@code building=tunnel},</li>
+     *   <li>{@code building=*} paired with an active buried {@code tunnel=yes} tag
+     *       (e.g. Bank Station ticket-hall corridor {@code way 256573106}), or</li>
+     *   <li>purely negative {@code level=*} ({@code maxLevel < 0}, e.g. {@code level=-0.8}, {@code level=-1})
+     *       on an indoor/basement element without explicit multi-storey above-ground {@code building:levels}.</li>
+     * </ul>
+     * A bare {@code layer < 0} alone NEVER hides an above-ground building.
+     */
+    public static boolean isUndergroundBuilding(
+            String buildingSubType, String locationTag, String tunnelTag,
+            String indoorTag, String levelTag, int explicitAboveGroundLevels) {
+        if (isUndergroundLocation(locationTag)) return true;
+        if (buildingSubType != null) {
+            String sub = buildingSubType.trim().toLowerCase();
+            if ("underground".equals(sub) || "tunnel".equals(sub)) {
+                return true;
+            }
+        }
+        if (isActiveTunnelTag(tunnelTag) && !isSurfacePassage(tunnelTag, null, locationTag)) {
+            return true;
+        }
+        return isPurelySubterraneanLevel(levelTag)
+                && (isActiveIndoorTag(indoorTag) || explicitAboveGroundLevels <= 0);
+    }
 
     /**
      * True when a non-building feature (e.g. {@code barrier=wall}, {@code fence}, {@code railway=platform})
@@ -389,7 +508,7 @@ public final class OsmLayerRules {
             String tunnelTag, String coveredTag, String locationTag,
             String indoorTag, String levelTag, int layer) {
         if (isUndergroundLocation(locationTag)) return true;
-        if (isPurelySubterraneanLevel(levelTag)) return true;
+        if (layer <= 0 && isPurelySubterraneanLevel(levelTag)) return true;
         if (isActiveIndoorTag(indoorTag) && layer < 0) return true;
         return isActiveTunnelTag(tunnelTag) && !isSurfacePassage(tunnelTag, coveredTag, locationTag);
     }
@@ -409,28 +528,45 @@ public final class OsmLayerRules {
         return isCoveredTag(coveredTag);
     }
 
+    /**
+     * True when a waterway is a navigable underground boat canal tunnel
+     * ({@code waterway=canal} with {@code tunnel=yes} or {@code tunnel=canal}),
+     * as opposed to a buried drainage pipe/culvert/flooded siphon.
+     */
+    public static boolean isNavigableCanalTunnel(
+            String waterwayTag, String tunnelTag, String locationTag) {
+        if (waterwayTag == null || !"canal".equalsIgnoreCase(waterwayTag.trim())) {
+            return false;
+        }
+        if (tunnelTag != null) {
+            String t = tunnelTag.trim().toLowerCase();
+            if (NON_NAVIGABLE_WATER_TUNNELS.contains(t) || INACTIVE_TUNNEL_LIFECYCLE.contains(t)) {
+                return false;
+            }
+            if ("yes".equals(t) || "canal".equals(t)) {
+                return true;
+            }
+        }
+        return isUndergroundLocation(locationTag);
+    }
 
     /**
-     * Effective positive bridge stacking level in {@code [1, 5]}.
+     * Effective positive bridge stacking level in {@code [1, MAX_LAYER]}.
      * Bridges without {@code layer=*} or with erroneous {@code layer <= 0}
      * default to level {@code 1} so they still span above ground and water.
      */
-    /**
-     * Floor range used by the underground building check. Uses {@code level=*} when present.
-     * Otherwise uses {@code max_level=*}, with {@code min_level=*} as the lower bound when present.
-     * {@code min_level} alone is not used, because its upper bound is unknown.
-     */
-    public static String buildingLevelFallback(String levelRaw, String minLevelRaw, String maxLevelRaw) {
-        if (levelRaw != null && !levelRaw.isBlank()) return levelRaw;
-        if (maxLevelRaw == null || maxLevelRaw.isBlank()) return null;
-        String max = maxLevelRaw.trim();
-        String min = (minLevelRaw == null || minLevelRaw.isBlank()) ? max : minLevelRaw.trim();
-        return min + ";" + max;
-    }
-
     public static int effectiveBridgeLayer(int rawLayer) {
         if (rawLayer >= 1) return Math.min(rawLayer, MAX_LAYER);
         return 1;
+    }
+
+    /** {@code building:levels=0}: nothing stands above ground, so no surface shell is built. */
+    static boolean explicitlyNoAboveGroundLevels(java.util.Map<String, String> tags) {
+        if (tags == null) return false;
+        String raw = tags.get("building:levels");
+        if (raw == null || raw.length() > 32) return false;
+        try { return Double.parseDouble(raw.trim()) == 0.0; }
+        catch (RuntimeException ignored) { return false; }
     }
 
     /** A local Studio layer edit is an explicit placement instruction for that building. */
@@ -440,14 +576,14 @@ public final class OsmLayerRules {
     }
 
     /**
-     * Effective downward stacking level in {@code [1, 5]} for a confirmed buried tunnel.
+     * Effective downward stacking level in {@code [1, MAX_LAYER]} for a confirmed buried tunnel.
      */
     public static int effectiveTunnelLevel(int rawLayer) {
         return effectiveTunnelLevel(rawLayer, null);
     }
 
     /**
-     * Effective downward stacking level in {@code [1, 5]} combining {@code layer=*} and {@code level=*}.
+     * Effective downward stacking level in {@code [1, MAX_LAYER]} combining {@code layer=*} and {@code level=*}.
      * Outdoor {@code layer < 0} takes priority; when {@code layer == 0} (common on {@code indoor=yes}
      * station corridors), negative {@code level=*} supplies the basement floor depth.
      */
@@ -473,11 +609,17 @@ public final class OsmLayerRules {
             String levelTag,
             int layer,
             double approxLengthMeters) {
+        if (type == OsmStructureIndex.StructureType.CANAL_TUNNEL) {
+            return OsmStructureIndex.TunnelShape.CANAL_TUNNEL;
+        }
         if (isAvalancheProtector(tunnelTag, coveredTag)) {
             return OsmStructureIndex.TunnelShape.AVALANCHE_GALLERY;
         }
         if (!buriedTunnel && surfacePassage) {
             return OsmStructureIndex.TunnelShape.BUILDING_PASSAGE;
+        }
+        if (isSubwayStairs(subType, tunnelTag, coveredTag, locationTag, indoorTag, levelTag, layer)) {
+            return OsmStructureIndex.TunnelShape.SUBWAY_STAIRS;
         }
         if (!buriedTunnel) {
             return OsmStructureIndex.TunnelShape.NONE;

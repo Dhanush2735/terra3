@@ -93,8 +93,9 @@ public class OsmStructureIndex {
         RUNWAY,    // aeroway=runway|taxiway|helipad
         APRON,     // aeroway=apron (area)
         POOL,      // leisure=swimming_pool (area)
-        SURFACE_CONTEXT, BURIED_WATERWAY, BIOME_AREA, // mapped beach/wetland/mangrove/glacier
+        BIOME_AREA, // mapped beach/wetland/mangrove/glacier
         PLATFORM,  // railway=platform (area or line)
+        CANAL_TUNNEL, // navigable waterway=canal + tunnel=yes/canal
         NODE_FEATURE  // OSM point nodes mapped via OsmBlockMappingRegistry (bench, signals, buffer_stop, etc.)
     }
 
@@ -238,6 +239,8 @@ public class OsmStructureIndex {
          * constructor call sites stay untouched.
          */
         public double                explicitWidth = 0;
+        /** Shape of a man_made=bridge area, whose nodes are only its long axis; null for every other way. */
+        public OsmNode[]             outlineRing = null;
         /**
          * Key:layer vertical-context flags (set post-construction so existing
          * constructor signatures remain unchanged):
@@ -262,8 +265,13 @@ public class OsmStructureIndex {
                                      isRailBridge;
         public final long            osmId, parentOsmId;
         public final int             levels, lanes;
-        /** Vertical layer. */
+        /**
+         * Vertical layer. Mutable only so {@link #applyChainFloors} can give a buried
+         * path without its own {@code layer}/{@code level} the depth of the ways it joins.
+         */
         public int                   layer;
+        /** Floors of this way's nodes that carry their own tag (a lift, say), for the same rule. */
+        public Map<Long, Integer>    nodeFloors = Map.of();
         public final double          height, minHeight,
                                      roofHeight,
                                      roofDirection;
@@ -1101,12 +1109,13 @@ public class OsmStructureIndex {
         return switch (type) {
             case BUILDING,
                  BUILDING_PART,
-                 SURFACE_CONTEXT, TOWER -> config.buildings;
+                 TOWER          -> config.buildings;
             case ROAD, FOOTWAY,
                  CYCLEWAY       -> config.roads;
             case RAILWAY,
                  PLATFORM       -> config.railways;
             case BRIDGE, PIER   -> config.bridges;
+            case CANAL_TUNNEL   -> config.roads || config.railways || config.bridges;
             case WALL, FENCE,
                  BARRIER        -> config.walls;
             case GARDEN, PARK,
@@ -1115,7 +1124,7 @@ public class OsmStructureIndex {
                  MEADOW, PARKING,
                  SAND, ROCK, TREE_ROW,
                  TREE, RUNWAY,
-                 APRON, BURIED_WATERWAY, BIOME_AREA -> config.landuse;
+                 APRON, BIOME_AREA -> config.landuse;
             case STREET_LAMP,
                  PYLON,
                  NODE_FEATURE   -> config.streetLights;
@@ -1146,7 +1155,6 @@ public class OsmStructureIndex {
         // cheaper on the wire than the old uncompressed narrow query while
         // covering roughly twice the feature types.
         String queryStr = "[out:json][timeout:" + timeoutSec + "];("
-            + "nwr[\"tourism\"=\"museum\"](" + bbox + ");"
             + "relation[\"amenity\"=\"parking\"](" + bbox + ");"
             + "way[\"building\"](" + bbox + ");"
             + "relation[\"building\"]"
@@ -1161,6 +1169,8 @@ public class OsmStructureIndex {
             + "|subway|tram|narrow_gauge|funicular"
             + "|monorail|platform)$\"](" + bbox + ");"
             + "way[\"bridge\"](" + bbox + ");"
+            + "node[\"bridge:support\"](" + bbox + ");"
+            + "way[\"bridge:support\"](" + bbox + ");"
             // Some mapped bridges are multipolygon/route relations whose
             // member ways carry no individual bridge tag.
             + "relation[\"bridge\"](" + bbox + ");"
@@ -1211,7 +1221,9 @@ public class OsmStructureIndex {
             + "node[\"power\"~\"^(tower|pole|generator)$\"]"
             + "(" + bbox + ");"
             + "way[\"waterway\"~\"^(dam"
-            + "|weir|river|stream|drain|ditch|canal|pressurised|tidal_channel)$\"](" + bbox + ");"
+            + "|weir)$\"](" + bbox + ");"
+            + "way[\"waterway\"=\"canal\"][\"tunnel\"]"
+            + "(" + bbox + ");"
             + "node[\"highway\"~\"^(street_lamp|traffic_signals|bus_stop)$\"]"
             + "(" + bbox + ");"
             + "node[\"amenity\"~\"^(bench|waste_basket"
@@ -1411,12 +1423,16 @@ public class OsmStructureIndex {
             List<BridgeOutline> batchOutlines = new ArrayList<>();
             List<ZoneOutline> batchZones = new ArrayList<>();
             List<OsmNode> batchEntrances = new ArrayList<>();
+            // First visits must join connected tunnels exactly like later visits do.
+            List<OsmStructure> batchStructures = new ArrayList<>();
+            Map<String, Integer> batchNodeFloors = new HashMap<>();
             boolean locallyChanged=false;
             if (elements != null) {
                 for (JsonElement el : elements) {
                     JsonObject obj = localPatch.apply(el.getAsJsonObject());
                     if(obj!=el)locallyChanged=true;
-                    if(obj==null)continue;
+                    if (obj == null) continue;
+                    collectChainNodeFloor(obj, batchNodeFloors);
                     OsmNode entNode = entranceNodeOf(obj);
                     if (entNode != null) {
                         batchEntrances.add(entNode);
@@ -1518,6 +1534,7 @@ public class OsmStructureIndex {
                         splitRelationOuterParts(obj, parsed);
                     List<OsmStructure> all = parts.isEmpty()
                         ? List.of(parsed) : parts;
+                    batchStructures.addAll(all);
                     // assign to every tile the bbox overlaps
                     // (margin matches point-query tolerance)
                     int aLo = (int) Math.floor(
@@ -1550,6 +1567,8 @@ public class OsmStructureIndex {
                         }
                 }
             }
+
+            applyChainFloors(batchStructures, batchNodeFloors);
 
             for (int ta = tLatMin; ta <= tLatMax; ta++) {
                 for (int to = tLonMin; to <= tLonMax; to++) {
@@ -2147,9 +2166,11 @@ public class OsmStructureIndex {
             List<ZoneOutline> zones = new ArrayList<>();
             List<BridgeOutline> outlines = new ArrayList<>();
             List<OsmNode> entrances = new ArrayList<>();
+            Map<String, Integer> chainNodeFloors = new HashMap<>();
             for (JsonElement el : elements) {
                 JsonObject obj = localPatch.apply(el.getAsJsonObject());
-                if(obj==null)continue;
+                if (obj == null) continue;
+                collectChainNodeFloor(obj, chainNodeFloors);
                 ContextPoi poi = contextPoiOf(obj);
                 if (poi != null) pois.add(poi);
                 ZoneOutline zo = zoneOutlineOf(obj);
@@ -2180,6 +2201,7 @@ public class OsmStructureIndex {
                     + "ways inherited name/structure from {} "
                     + "man_made=bridge outlines",
                     bEnriched, outlines.size());
+            applyChainFloors(structures, chainNodeFloors);
             return new StructureTile(
                 structures.toArray(
                     new OsmStructure[0]), true);
@@ -2189,6 +2211,85 @@ public class OsmStructureIndex {
                 e.getMessage());
             return StructureTile.FAILED;
         }
+    }
+
+    /**
+     * Chain floor switch. On by default. Turn off with {@code -Dterra.chainFloor=false}.
+     * See {@link ChainFloorResolver} for the rules.
+     */
+    static final boolean CHAIN_FLOOR_ON =
+            !"false".equalsIgnoreCase(System.getProperty("terra.chainFloor", "true"));
+
+    /** Records a tagged node's floor (layer, else level) for the chain walk. */
+    private static void collectChainNodeFloor(JsonObject obj, Map<String, Integer> out) {
+        if (!obj.has("type") || !"node".equals(obj.get("type").getAsString())
+                || !obj.has("tags") || !obj.has("id")) return;
+        JsonObject tags = obj.getAsJsonObject("tags");
+        Integer f = ChainFloorResolver.parseFloor(
+                jsonString(tags, "layer"), jsonString(tags, "level"));
+        if (f != null) out.put(Long.toString(obj.get("id").getAsLong()), f);
+    }
+
+    private static String jsonString(JsonObject o, String key) {
+        return o.has(key) && o.get(key).isJsonPrimitive() ? o.get(key).getAsString() : null;
+    }
+
+    /**
+     * Gives untagged buried footpaths a depth from the chain of connected ways.
+     *
+     * <p>Only ways that are already buried (tunnel or underground) and have no own
+     * {@code layer}/{@code level} are changed, and only when the chain gives one clear
+     * floor at or below ground-minus-one. Conflicts and unknowns are left unchanged.
+     * Limitation: the chain only sees ways in the same tile response.
+     *
+     * @return number of ways whose depth was changed
+     */
+    static int applyChainFloors(List<OsmStructure> structures, Map<String, Integer> nodeFloor) {
+        if (!CHAIN_FLOOR_ON) return 0;
+        List<ChainFloorResolver.Way> ways = new ArrayList<>();
+        Map<String, OsmStructure> byId = new HashMap<>();
+        for (OsmStructure s : structures) {
+            if (!"way".equals(s.osmElementType) || s.nodes == null || s.isArea
+                    || s.rawTags == null) continue;
+            String hw = s.rawTags.get("highway");
+            if (hw == null) continue;
+            List<String> ids = new ArrayList<>(s.nodes.length);
+            Map<Long, Integer> own0 = new HashMap<>();
+            for (OsmNode n : s.nodes) {
+                if (n == null || n.nodeId == 0L) continue;
+                String nid = Long.toString(n.nodeId);
+                ids.add(nid);
+                Integer tagged = nodeFloor.get(nid);
+                if (tagged != null) own0.put(n.nodeId, tagged);
+            }
+            if (!own0.isEmpty()) s.nodeFloors = own0;
+            String id = Long.toString(s.osmId);
+            Integer own = ChainFloorResolver.parseFloor(
+                    s.rawTags.get("layer"), s.rawTags.get("level"));
+            ways.add(new ChainFloorResolver.Way(id, hw, own, ids));
+            byId.put(id, s);
+        }
+        Map<String, ChainFloorResolver.Result> res = ChainFloorResolver.resolve(ways, nodeFloor);
+        int changed = 0;
+        int conflicts = 0;
+        for (Map.Entry<String, ChainFloorResolver.Result> e : res.entrySet()) {
+            ChainFloorResolver.Result r = e.getValue();
+            if (ChainFloorResolver.CONFLICT.equals(r.status)) conflicts++;
+            if (!ChainFloorResolver.DERIVED.equals(r.status)) continue;
+            OsmStructure s = byId.get(e.getKey());
+            if (s == null || r.floor == null || r.floor > -1) continue;
+            if (!(s.tunnel || s.underground)) continue;   // only already-buried ways
+            if (s.layer <= -1                             // already has a depth of its own
+                    || OsmLayerRules.deepestUndergroundLevel(s.levelTag) > 0) continue;
+            s.layer = r.floor;
+            changed++;
+        }
+        if (changed > 0 || conflicts > 0) {
+            LOGGER.info("CHAIN FLOOR: {} buried ways given a depth from connected ways, "
+                + "{} conflicts left unchanged, {} ways in tile",
+                changed, conflicts, ways.size());
+        }
+        return changed;
     }
 
     /**
@@ -2573,6 +2674,7 @@ public class OsmStructureIndex {
         copy.rawTags = b.rawTags;
         copy.entranceNodes = b.entranceNodes;
         copy.explicitWidth = b.explicitWidth;
+        copy.outlineRing = b.outlineRing;
         copy.underground = b.underground;
         copy.buildingPassage = b.buildingPassage;
         copy.hasValidLayerContext = b.hasValidLayerContext;
@@ -2763,6 +2865,7 @@ public class OsmStructureIndex {
                 copy.rawTags = s.rawTags;
                 copy.entranceNodes = s.entranceNodes;
                 copy.explicitWidth = s.explicitWidth;
+                copy.outlineRing = s.outlineRing;
                 copy.underground = s.underground;
                 copy.buildingPassage = s.buildingPassage;
                 copy.hasValidLayerContext = s.hasValidLayerContext;
@@ -2992,6 +3095,7 @@ public class OsmStructureIndex {
         copy.rawTags = s.rawTags;
         copy.entranceNodes = s.entranceNodes;
         copy.explicitWidth = s.explicitWidth;
+        copy.outlineRing = s.outlineRing;
         copy.underground = s.underground;
         copy.buildingPassage = s.buildingPassage;
         copy.hasValidLayerContext = s.hasValidLayerContext;
@@ -3203,6 +3307,9 @@ public class OsmStructureIndex {
         boolean surfacePassage =
             OsmLayerRules.isSurfacePassage(
                 tunnelTag, coveredTag, locationTag);
+        tunnel = OsmLayerRules.isBuriedWay(
+            tunnelTag, coveredTag, locationTag,
+            indoorTag, levelTag, layer);
         boolean isSubway =
             "subway".equals(
                 getTag(tags, "railway"))
@@ -3316,6 +3423,13 @@ public class OsmStructureIndex {
                     getTag(tags, "area"))
                     || "multipolygon".equals(getTag(tags,"type"))
                     || getTag(tags, "building") != null;
+            } else if ("platform_edge".equals(rwLow)
+                    && layer < 0 && !tunnel && !hasBridgeTag) {
+                // Edge of a platform below the street. Platforms down
+                // there are not built, and their edges must not turn
+                // into rails and gravel on the street above.
+                type = StructureType.PLATFORM;
+                subType = rwLow;
             } else if (rwLow != null
                     && !"proposed".equals(rwLow)
                     && !"planned".equals(rwLow)
@@ -3335,6 +3449,17 @@ public class OsmStructureIndex {
                         resolveBridgeType(
                             bridgeTagValue,
                             bridgeStructureTag);
+                } else if (OsmLayerRules.isBuriedSubway(
+                        isSubway, false, tunnelTag,
+                        coveredTag, locationTag,
+                        indoorTag, levelTag, cuttingTag,
+                        embankmentTag, layer)) {
+                    if (layer >= 0
+                            && OsmLayerRules
+                                .deepestUndergroundLevel(
+                                    levelTag) == 0)
+                        layer = -1;
+                    tunnel = true;
                 }
             }
         }
@@ -3550,16 +3675,18 @@ public class OsmStructureIndex {
 
         if (type == null) {
             String ww = getTag(tags, "waterway");
-            if (UndergroundRoute.waterway(ww) && "way".equals(objType)
-                    && UndergroundRoute.band(extractRawTags(tags))>0) {
-                type=StructureType.BURIED_WATERWAY;
-                subType=ww;
-            } else if ("dam".equals(ww)
+            if ("dam".equals(ww)
                     || "weir".equals(ww)) {
                 type = StructureType.PIER;
                 subType = ww;
                 isArea = "yes".equals(
                     getTag(tags, "area"));
+            } else if (OsmLayerRules
+                    .isNavigableCanalTunnel(
+                        ww, tunnelTag, locationTag)) {
+                type = StructureType.CANAL_TUNNEL;
+                subType = "canal";
+                tunnel = true;
             }
         }
 
@@ -3714,6 +3841,17 @@ public class OsmStructureIndex {
             }
         }
 
+        // Where a bridge really stands: a node or a small area (Southwark
+        // Bridge, London Bridge and Tower Bridge are mapped like this).
+        if (type == null || type == StructureType.PIER) {
+            String support = getTag(tags, "bridge:support");
+            if (support != null && !"no".equals(support)) {
+                type = StructureType.PIER;
+                subType = OsmBridgeBuilder.SUPPORT;
+                isArea = false;
+            }
+        }
+
         Map<String, String> rawTagMap = null;
         if ("node".equals(objType)) {
             rawTagMap = extractRawTags(tags);
@@ -3727,9 +3865,6 @@ public class OsmStructureIndex {
             }
         }
 
-        if (!"node".equals(objType) && type == null && "museum".equals(getTag(tags,"tourism"))) {
-            type=StructureType.SURFACE_CONTEXT; subType="museum"; isArea=true;
-        }
         if (type == null) return null;
         if (rawTagMap == null) {
             rawTagMap = extractRawTags(tags);
@@ -3798,8 +3933,13 @@ public class OsmStructureIndex {
         // footprint, not a loop to walk. Collapse to the long-axis
         // centerline so length + heading come from the way nodes.
         double areaWidth = 0;
+        OsmNode[] outlineRing = null;
+        // A roundabout or a ring-shaped walkway on a bridge is a closed
+        // line as well, but no area.
         if (type == StructureType.BRIDGE
-                && nodeList.size() >= 4) {
+                && nodeList.size() >= 4
+                && ("bridge".equals(subType)
+                    || "yes".equals(getTag(tags, "area")))) {
             OsmNode first = nodeList.get(0);
             OsmNode last = nodeList.get(
                 nodeList.size() - 1);
@@ -3819,6 +3959,7 @@ public class OsmStructureIndex {
                         (int) Math.round(metrics[0]),
                         (int) Math.round(metrics[1]),
                         bridgeStructure);
+                    outlineRing = nodeList.toArray(new OsmNode[0]);
                     nodeList = new ArrayList<>(
                         java.util.Arrays.asList(cl));
                     isArea = false;
@@ -3833,7 +3974,8 @@ public class OsmStructureIndex {
             || type == StructureType.TREE
             || type == StructureType.TOWER
             || type == StructureType.PYLON
-            || type == StructureType.NODE_FEATURE;
+            || type == StructureType.NODE_FEATURE
+            || OsmBridgeBuilder.SUPPORT.equals(subType);
         if (!pointFeature && nodeList.size() < 2)
             return null;
 
@@ -3910,11 +4052,22 @@ public class OsmStructureIndex {
         String roofColour =
             getTag(tags, "roof:colour");
 
-        boolean effectiveTunnel = switch(type){
-            case ROAD, FOOTWAY, CYCLEWAY, RAILWAY, PLATFORM, BURIED_WATERWAY ->
-                nodeList.size()>1 && UndergroundRoute.band(rawTagMap)>0;
-            default -> false;
-        };
+        boolean subwayStairs =
+            type == StructureType.FOOTWAY
+            && OsmLayerRules.isSubwayStairs(
+                subType, tunnelTag, coveredTag,
+                locationTag, indoorTag, levelTag,
+                layer);
+
+        boolean effectiveTunnel =
+            ((type == StructureType.ROAD
+                || type == StructureType.FOOTWAY
+                || type == StructureType.CYCLEWAY
+                || type == StructureType.RAILWAY
+                || type == StructureType.RUNWAY
+                || type == StructureType.CANAL_TUNNEL)
+                && tunnel)
+            || subwayStairs;
 
         double approxLenM = 0.0;
         for (int ni = 0; ni < nodeList.size() - 1; ni++) {
@@ -3928,14 +4081,14 @@ public class OsmStructureIndex {
                 dLat * dLat + dLon * dLon);
         }
 
+        String undergroundLevelsStr =
+            getTag(tags, "building:levels:underground");
         int rawExplicitLevels = 0;
         if (levelsStr != null) try {
             rawExplicitLevels = Integer.parseInt(
                 levelsStr.trim());
         } catch (NumberFormatException ignored) {}
 
-        if (type==StructureType.PARKING && "parking".equals(rawTagMap.get("amenity"))
-                && UndergroundPlan.bands(rawTagMap,false).length>0) type=StructureType.BUILDING;
         OsmStructure parsed = new OsmStructure(type, subType, name,
             nodeList.toArray(new OsmNode[0]),
             isArea, osmId, material, levels, height,
@@ -3959,21 +4112,32 @@ public class OsmStructureIndex {
                 subType, indoorTag, levelTag);
         if (type == StructureType.BUILDING
                 || type == StructureType.BUILDING_PART) {
-            parsed.underground = UndergroundPlan.bands(rawTagMap,false).length>0;
+            parsed.underground = OsmLayerRules
+                .isUndergroundBuilding(
+                    subType, locationTag, tunnelTag,
+                    indoorTag, levelTag,
+                    rawExplicitLevels)
+                || OsmLayerRules.isFullyUndergroundByLevelTags(
+                    levelsStr, undergroundLevelsStr);
         } else if (type == StructureType.ROAD
                 || type == StructureType.FOOTWAY
                 || type == StructureType.CYCLEWAY
                 || type == StructureType.RAILWAY
-                || type == StructureType.RUNWAY) {
-            parsed.underground = effectiveTunnel;
-            parsed.buildingPassage = !effectiveTunnel && surfacePassage;
-        } else if (type == StructureType.PLATFORM || type == StructureType.BURIED_WATERWAY) {
-            parsed.underground = effectiveTunnel;
+                || type == StructureType.RUNWAY
+                || type == StructureType.CANAL_TUNNEL) {
+            parsed.underground = effectiveTunnel
+                || OsmLayerRules.isUndergroundLocation(
+                    locationTag);
+            parsed.buildingPassage = !parsed.underground
+                && surfacePassage;
         } else if (type != StructureType.BRIDGE) {
             parsed.underground = OsmLayerRules
                 .isUndergroundNonBuildingFeature(
                     tunnelTag, coveredTag, locationTag,
-                    indoorTag, levelTag, layer);
+                    indoorTag, levelTag, layer)
+                || (type == StructureType.PARKING
+                    && "underground".equalsIgnoreCase(getTag(tags, "parking")))
+                || "platform_edge".equals(subType);
             parsed.buildingPassage = !parsed.underground
                 && surfacePassage;
         }
@@ -3999,6 +4163,8 @@ public class OsmStructureIndex {
         } catch (NumberFormatException ignored) {}
         if (parsed.explicitWidth <= 0 && areaWidth > 0)
             parsed.explicitWidth = areaWidth;
+        parsed.outlineRing = outlineRing;
+        if (outlineRing != null) parsed.explicitWidth = areaWidth;
         return parsed;
     }
 

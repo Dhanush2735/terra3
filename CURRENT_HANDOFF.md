@@ -1,8 +1,122 @@
-# Terra3 underground implementation handoff
+# Terra3 implementation handoff
 
-## Current work
+## Current state (2026-12-24): bridges and everything above ground by tags
 
-Implementing underground OSM-tag behavior in this checkout, with the latest correction addressing missing `highway=steps` rendering. The user's world archive is inspection-only and must remain untouched.
+The owner accepted the underground ("underground is perfect for now") and asked for the overground: bridge types, structural details, ramps "and many more". The rule is the same: tags decide, `layer` before `level`. All rules are in `BRIDGE_RULES.md`. JAR: `terraplusplus-2.0.0-alpha.jar`, 20,288,201 bytes, SHA-256 `3db97de7bf36b14b...`.
+
+**Changed**
+- `OsmBridgeBuilder.java` is new and builds all bridges, ramps, bridge stairs, raised platforms and approach streets. The 19 separate methods in `OsmStructureGenerator` are gone.
+- `OsmStructureIndex` keeps the shape of a `man_made=bridge` outline, reads `bridge:support`, and leaves roundabouts and ring-shaped walkways on bridges as rings.
+- Station buildings with a positive `layer` that a viaduct runs through stand at 8 x their own `layer`. Before, they were set on the deck of the viaduct. Other buildings still ignore `layer`.
+- Tracks on the ground follow the same line rule as on bridges: one unbroken row of rails, turned the way the track runs.
+- Buildings: the ground under a raised station keeps its grass; parts with a `min_height` are built over water too; a mapped pier (`bridge:support`) is solid stone; walls have the same shape in the live path as in a whole chunk.
+- The live path builds the bridges of a column once, from the whole list. `AsyncStructureManager` prepares them before a chunk is queued.
+
+**Measured** outside the game with real map data and real heights. "Before" is the JAR of 2026-12-23.
+
+| | before | now |
+|---|---|---|
+| Bridges for people and cars that can be crossed from street to street without a jump: Parade Ground | 1 of 4 | 4 of 4 |
+| Durgam Cheruvu | 1 of 9 | 9 of 9 |
+| Secunderabad station | 0 of 4 | 4 of 4 |
+| Thames, Southwark Bridge to London Bridge | 4 of 37 | 31 of 37 |
+| Tower Bridge | 1 of 12 | 11 of 12 |
+| Tracks on bridges without a gap, all sites | 10 of 61 | 60 of 61 |
+| Metres of street, path and track near bridges that a bridge blocks (of 35,081 m) | 518 m | 8 m |
+
+- Underground: no block below ground differs at Rajiv Chowk; at Bank 41 differ, all of them foundations of building parts beside a footbridge.
+- Whole chunk and live path give the same blocks on every bridge at Parade Ground, Tower Bridge, Secunderabad and on the test map with all 19 types.
+- Time for 1,258 chunks along the Thames: whole chunks 26 s (before 23 s), live path 52 s (before 62 s). Planning the bridges of a chunk takes 0.9 ms at the median, 154 ms at most; while map tiles are missing 8 ms, 55 ms at most.
+- All 33 checks in `tools/` pass (`BridgeCheck` is new). `TestTunnelAndSubwaySystem`: 108 of 108.
+- Forge 1.20.1-47.2.0 server, fresh world, 96 chunks at Secunderabad station: no exception. Footbridge 1588616317 stands at the same heights as in the calculation. The run ended there because the test machine ran out of memory (3,602 half-made Minecraft chunks; the bridge class held 8 plans).
+
+**Not verified:** nobody has looked at it in the game client. The queue on the server thread was not used in the server run, only in the calculation.
+
+**Open**
+- Station 500394344 (Secunderabad West) is still forced to layer 1 by a special case in `elevatedBuildingOffset`, an earlier wish of the owner. The map gives it no `layer` today, so by its tags it would stand on the ground.
+- Not crossed without a jump: 159860009 (handrail of a stair beside it), 815996067 and 1555346833 (a step in the ground), 815996074 (a building part over the path), 203711144 and 625517747 (paths below London Bridge), 193460056 (a castle building over the road). Track 1028919308 joins another track before its end.
+- Where a pavement has a `layer` and the road beside it has none, the two part (approach of Tower Bridge).
+
+**Next:** the owner looks at a new world. Existing chunks are not rewritten.
+
+---
+
+## State of 2026-12-23: underground depth exactly by tags, `layer` before `level`
+
+The owner's rule: "terrain has to be generated exactly according to tags" and "use layer as a priority and level as next. layer>level". The underground design is still the old one (next section).
+
+**Rules in the code now**
+- A negative `layer` sets the depth. `level` counts only without one. Floor = 4 + 8 x number below the street; a subway track lies one block lower.
+- Every path keeps the depth of its own tags, half floors included. Joined paths no longer share one depth. Only buried ways with neither number take the depth of the way they join.
+- A positive `layer` keeps paths, stairs, walls and platforms above ground, whatever their `level` says. `layer=0` says nothing. The cut-off at five floors is gone (limit 12, against typing errors).
+- A stair joins the floors of the paths it shares a map node with. Two nodes in the same place are not the same node. With the same floor at both ends the stair is a level passage without steps.
+- A stair without underground tags goes down only when the map joins it to a passage: by a shared node, by ending in one without touching the street, or by a path without tags that leads from its lower end (by `incline`) into the passage. A tunnel that only runs below a street stair no longer turns it into an entrance.
+- A stair whose length is enough for its height stays straight. Only shorter ones become a loop.
+- A stair's headroom never removes the floor of a passage above it; three free blocks stay below that floor.
+
+**Measured** on the real map of both stations, placed on flat and on hilly made-up ground outside the game. "Before" is the code of 2026-12-22.
+
+| | before | now |
+|---|---|---|
+| Numbered paths, roads and tracks at their exact depth, Rajiv Chowk | 30 of 83 | 86 of 86 |
+| The same, Bank | 159 of 197 | 197 of 200 |
+| Paths and stairs that can be walked to from the street, Rajiv, flat / hilly | 133 of 139 / 130 of 139 | 133 of 140 / 133 of 140 |
+| The same, Bank, flat / hilly | 193 of 228 / 194 of 230 | 201 of 215 / 206 of 216 |
+
+All 32 checks in `tools/` pass (`TagDepthCheck` is new; `StudioVectorCheck` had no tiles to test). `TestTunnelAndSubwaySystem`: 108 of 108. S3, S8, S9 and S13 expected `level` to beat `layer` and now follow the owner's rule; S44 and S45 are new. World Studio's below-ground view shows the same depths as the blocks for all tunnels and stairs at Rajiv, and at Bank for 160 of 162 tunnels and all 39 stairs.
+
+**Not verified:** this JAR has not run in the game.
+
+**Open**
+- Where the tags of joined paths disagree, the paths no longer meet. Rajiv: walkways 660372864, 660372872, 660372892 and 660372921 (`layer=-2`, 20 down) join paths with `layer=-4` (36 down), so they and stairs 660372885 and 660372928 cannot be reached. Stair 1566462840 joins nothing in the map.
+- Bank, not reachable on flat ground: 258986244, 258986247, 258986248, 308698033, 308892775, 569024790, 569024792, 569024793, 569024939, 569024941, 652398209 and stairs 430750602, 569024656, 569024938. On hilly ground it is ten of them.
+- Three paths at Bank are not exactly at their depth: 569024654 and 569024660 (2 blocks too high) and 652398209.
+- A negative `layer` without an underground tag leaves the way on the surface (19 ways at Rajiv, 8 at Bank). A building's `layer` counts only when set in World Studio.
+
+**Next:** the owner looks at a new world. Existing chunks are not rewritten.
+
+---
+
+## State of 2026-12-22: the old underground code is back
+
+The owner prefers the underground structures of the old Terra3 (`terra3.zip`, code from about 11-14 December) and asked for the new ones to be removed and the old ones put back. Base: commit 0c4f9de.
+
+**Changed**
+- Removed: the nine `Underground*.java` classes, `SurfaceCovers.java`, the 17 `Underground*Check` programs and `StationContextCheck`.
+- Back from the old version: which ways are buried (`OsmLayerRules`, `OsmStructureIndex`), tunnel and stair placement (`OsmStructureGenerator`, `StructureTickHandler`, `StructurePlacementQueue`), `TunnelGeometry`, `ChainFloorResolver`, canal tunnels, the cave guard around tunnels (`TerraChunkGenerator`, `TerraDensityFunctions`) and `historical/OhmStructureIndex`.
+- Kept: World Studio and its edits, explicit building layers, the station layer 1 fallback, zero-floor buildings, `PlacementWindow`, the disk-cache guard and the dependency versions in `build.gradle`.
+- World Studio's below-ground view (`StudioDepth`, `StudioGeometry`, `StudioPassage`, `StudioStyle`) now takes its depths from the generator. Rooms and platforms, which the old code does not build, show as grey outlines; basement floors are not drawn.
+
+**Different from the old version on purpose**
+- Connected passages are joined on the first visit to an area, not only on later ones.
+- Underground rooms, platforms and walls are never drawn on the street.
+- Map data that arrives after the chunk is placed faster (64 s instead of 185 s for the centre of Rajiv Chowk).
+- A Studio `layer` or `level` edit moves only the edited way; connected ways keep the depth the unedited map gives them.
+
+**How the old rules differ from the standing constraints below.** The owner's request is newer, so the old behaviour stands until they say otherwise.
+- (Changed on 2026-12-23, see above: `level` came first, and joined paths shared one depth.)
+- Box tunnels with a half-width of 5.5 blocks or more have a centre pillar every 6 blocks.
+- No underground rooms or platforms are built.
+
+**Verified**
+- Real Forge 1.20.1-47.2.0 server, fresh worlds, the 225 chunks around Rajiv Chowk, old version against this one: the 59,529 blocks of underground paths, stairs and tracks are identical, and nothing deeper than 3 blocks differs. No exceptions. The Microsoft and VIDA buildings were off, to save memory. With normal settings 212 of these chunks were finished, and all 59,416 underground blocks in them match the old version too. The server ran a test copy of the JAR with the client packets left out (see Open).
+- Placement outside a running game: all of Rajiv's centre on flat ground is byte-identical to the old version. At Bank on sloping ground nothing below ground differs; four platform edges at ground level do.
+- The 31 checks left in `tools/` pass (`StudioVectorCheck` had no tiles to test). `TestTunnelAndSubwaySystem` gives 101 passed and 5 failed (S3, S8, S9, S10, S13), the same as the old version.
+- `build -x test` succeeds and `tools/check_studio_jar.py` passes on the JAR.
+
+**Not verified:** nobody has looked at it in the game client, and World Studio's map has not been opened in the game.
+
+**Open**
+- (Fixed on 2026-12-23.) In both the old version and this one, five stairs near the centre of Rajiv Chowk cannot be climbed all the way: 660372896, 660372909, 660097252 and 660372930 have a rise of 2 or 3 blocks in one place, and 660372913 has an opening only 1 block high. Of the 71 underground paths and stairs there, 65 can be walked from the street; path 582355780 leaves the tested area, so it is undecided.
+- The mod does not start on a dedicated server. `CubicChunksNetwork.register` loads packet classes that use `ClientLevel`. The old version and commit 0c4f9de have the same code. Single-player is not affected.
+- Two runs of this same JAR gave different rock under the grass in three chunks of Central Park (sandstone in one, stone in the other). Cause not examined.
+- Five buildings at Bank stand 1 or 5 blocks higher or lower than at 0c4f9de, because doors no longer face buried ways.
+
+**Next:** the owner looks at a new world. Existing chunks are not rewritten.
+
+---
+
+**Everything from here to "Standing constraints" describes the newer underground code that was taken out.** It is kept for its measurements of the owner's saved worlds.
 
 ## Latest evidence: user-provided New World (89) archive
 
@@ -43,6 +157,8 @@ Implementing underground OSM-tag behavior in this checkout, with the latest corr
 
 ## Standing constraints
 
+Three of these do not fit the old underground code that is back in use; see "How the old rules differ" at the top.
+
 - **Tunnel traversal invariant:** generated tunnels must never be blocked. Keep the walkable interior continuously open, including at steps, junctions, crossings, portals, and chunk boundaries; walls/roofs must not fill the passage. A first source change repairs buried linear and area-route cores after building shells and restores route floors, rails/water, and stairs. It is policy-tested but not full-build/runtime-verified; standalone room shells still need an explicit clearance audit. Verify in a fresh world, not only from tags or block attribution.
 - **Tags are the instructions:** generate geometry from the effective OSM/Studio tags; do not hard-code a location-specific height or override a tag with an inferred peer value. Players can add and edit tags, and those edits are authoritative per tag: preserve untouched tags and do not let an unrelated stale original tag prevent a changed tag from applying. If explicit tags genuinely imply incompatible geometry, report/handle that conflict rather than silently guessing.
 - Station remains deliberately set to layer 3 for explicit Studio override testing; do not call this a bug. User says station should normally be at layer 1.
@@ -55,6 +171,8 @@ Implementing underground OSM-tag behavior in this checkout, with the latest corr
 `WayEdits.resolve` already applies each changed tag independently, supports adding a tag whose recorded prior value is absent, and preserves an unrelated updated source value when that tag's own edit is stale. Added a regression case to `tools/StudioEditsCheck.java`; the standalone check passed. Full generator/build integration remains pending.
 
 ## Existing underground coverage
+
+This section and the ones below describe the newer code that was taken out.
 
 Previous work includes basement building policy, zero-floor handling, underground building tags, `location=underwater`, `min_level`/`max_level` fallback with explicit `level=*` precedence, decimal/list layer rounding, buried transport/footway routes, crossings/junctions, stairs/flights/landings, rooms/lighting and regression tools. Read `UNDERGROUND_OSM_PLAN.md`, `UNDERGROUND_OSM_AUDIT.md`, and `OSM_TAG_GROUPS.md` for full intended coverage and limits.
 

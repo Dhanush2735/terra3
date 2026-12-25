@@ -1,5 +1,7 @@
 # Underground OSM structure audit
 
+> **2026-12-22:** the owner asked for the old Terra3 underground code back, and it is back. Where this audit names `Underground*` classes, it describes the newer code that was taken out. See `CURRENT_HANDOFF.md`.
+
 **Date:** 2026-11-28  
 **Scope:** underground buildings/features; road, rail, canal and pedestrian tunnels; station corridors/platforms; steps and escalators. Particular attention to misoriented/incomplete stairs and tunnel connections that appear to stop early.
 

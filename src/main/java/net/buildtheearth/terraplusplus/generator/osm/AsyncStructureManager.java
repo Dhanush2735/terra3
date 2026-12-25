@@ -616,6 +616,7 @@ public class AsyncStructureManager {
                     }
                     localReferences += local.size();
                     queuedChunks++;
+                    structureGen.prepareBridges(chunkX, chunkZ, local);
                     placementQueue.enqueue(chunkX, chunkZ, local,
                             task.tileLat, task.tileLon);
                 }

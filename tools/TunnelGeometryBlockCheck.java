@@ -27,9 +27,9 @@ public final class TunnelGeometryBlockCheck {
     private static int checks;
     private static void check(boolean ok,String label){if(!ok)throw new AssertionError(label);checks++;}
     private static World build(TunnelShape shape,boolean rail,boolean cycle,boolean water){
-        return build(shape,rail,cycle,water,2.5);
+        return build(shape,rail,cycle,water,2.5,1);
     }
-    private static World build(TunnelShape shape,boolean rail,boolean cycle,boolean water,double innerHW){
+    private static World build(TunnelShape shape,boolean rail,boolean cycle,boolean water,double innerHW,int axial){
         World world=new World();
         int top=72,height=TunnelGeometry.boreHeightFor(shape),bottom=top-height;
         for(int x=-10;x<=10;x++)for(int y=bottom;y<=top;y++)
@@ -37,7 +37,7 @@ public final class TunnelGeometryBlockCheck {
         for(int x=-10;x<=10;x++){
             double dist=Math.abs(x);
             TunnelGeometry.placeBuriedOrPortalColumn(new Column(world,x,0),shape,rail,cycle,
-                dist,x,innerHW,Math.abs(x),80,top,water,false,
+                dist,x,innerHW,axial,80,top,water,false,
                 Blocks.SMOOTH_STONE.defaultBlockState(),false);
         }
         return world;
@@ -73,9 +73,15 @@ public final class TunnelGeometryBlockCheck {
         int top=72,bottom=top-TunnelGeometry.BORE_HEIGHT_TALL;
         check(!flooded.get(0,bottom,0).isAir(),"water upgrade keeps floor");
         check(flooded.get(0,bottom+1,0).isAir() && flooded.get(0,top-1,0).isAir(),"water upgrade retains clear center");
-        World wide=build(TunnelShape.BOX_UNDERPASS,false,false,false,6.0);
+        // Wide boxes carry a centre pier every 6 blocks; both lanes beside it stay open.
         int boxBottom=72-TunnelGeometry.BORE_HEIGHT_COMPACT;
-        for(int y=boxBottom+1;y<72;y++)check(wide.get(0,y,0).isAir(),"wide box has no divider at Y="+y);
+        for(int axial=0;axial<12;axial++){
+            World wide=build(TunnelShape.BOX_UNDERPASS,false,false,false,6.0,axial);
+            for(int y=boxBottom+1;y<72;y++){
+                check(wide.get(0,y,0).isAir()==(axial%6!=0),"wide box pier at "+axial+" Y="+y);
+                check(wide.get(3,y,0).isAir()&&wide.get(-3,y,0).isAir(),"wide box lanes open at "+axial+" Y="+y);
+            }
+        }
         System.out.println(checks+" tunnel geometry block checks passed");
     }
 }

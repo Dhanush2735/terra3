@@ -13,7 +13,6 @@ package net.buildtheearth.terraplusplus.generator.osm;
 import net.buildtheearth.terraplusplus.config.TerraWorldConfig;
 import net.buildtheearth.terraplusplus.generator.TerraDensityFunctions;
 import net.buildtheearth.terraplusplus.generator.historical.GeneratedBlockOwnershipIndex;
-import net.buildtheearth.terraplusplus.generator.osm.OsmStructureIndex.BridgeStructure;
 import net.buildtheearth.terraplusplus.generator.osm.OsmStructureIndex.TunnelShape;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
@@ -142,11 +141,12 @@ public class OsmStructureGenerator {
     private static final double CORNER_PILLAR_M = 0.8;
     private static final double WINDOW_SPACING_M = 3.5;
     private static final int BRIDGE_HEIGHT = 8;
-    private static final int MIN_PILLAR_HEIGHT = 3;
+    private static final int TUNNEL_DEPTH = TunnelGeometry.BASE_DEPTH;
+    private static final int TUNNEL_HEIGHT = TunnelGeometry.BORE_HEIGHT_TALL;
+    private static final int TUNNEL_HALF_WIDTH = 3;
+    private static final int TUNNEL_LEVEL_STRIDE = TunnelGeometry.LEVEL_STRIDE;
     private static final int MIN_LEVELS_FOR_STAIRS = 2;
 
-    private static final double
-        LAYER_END_SEPARATION_M = 8.0;
     private static final double
         TREE_TRANSPORT_CLEARANCE_M = 2.0;
     private static final double
@@ -276,8 +276,7 @@ public class OsmStructureGenerator {
 
     // ── BRIDGE BLOCK STATES ───────────────────────────────────
     private static final BlockState
-        BRIDGE_DECK =
-            Blocks.SMOOTH_STONE.defaultBlockState(),
+
         BRIDGE_PILLAR =
             Blocks.STONE_BRICKS.defaultBlockState(),
         BRIDGE_ARCH =
@@ -300,6 +299,19 @@ public class OsmStructureGenerator {
             Blocks.WATER.defaultBlockState(),
         BRIDGE_PONTOON =
             Blocks.OAK_SLAB.defaultBlockState();
+
+    // ── TUNNEL BLOCK STATES ───────────────────────────────────
+    private static final BlockState
+        TUNNEL_WALL =
+            Blocks.STONE_BRICKS.defaultBlockState(),
+        TUNNEL_CEILING =
+            Blocks.SMOOTH_STONE.defaultBlockState(),
+        TUNNEL_FLOOR =
+            Blocks.SMOOTH_STONE.defaultBlockState(),
+        TUNNEL_SUPPORT =
+            Blocks.POLISHED_ANDESITE.defaultBlockState(),
+        TUNNEL_LIGHT =
+            Blocks.SEA_LANTERN.defaultBlockState();
 
     // ── MISC BLOCK STATES ─────────────────────────────────────
     private static final BlockState
@@ -567,23 +579,6 @@ public class OsmStructureGenerator {
     }
 
     // ================================================================
-    // DYNAMIC BRIDGE SCALING
-    // ================================================================
-
-    private int dynamicPillarSpacing(double totalLen){
-        return(int)Math.max(8,Math.min(20,
-            totalLen/8));}
-    private int dynamicTowerHeight(double totalLen){
-        return(int)Math.max(12,Math.min(30,
-            (totalLen/15)+10));}
-    private double dynamicArchSpan(double totalLen){
-        return Math.max(10,Math.min(25,totalLen/6));}
-    private int dynamicMinPillarHeight(
-            int deckBase,int sy){
-        return Math.max(MIN_PILLAR_HEIGHT,
-            (deckBase-sy)/3);}
-
-    // ================================================================
     // BRIDGE ZONE CHECK
     // ================================================================
 
@@ -615,7 +610,11 @@ public class OsmStructureGenerator {
             default->false;
         };}
 
-    // ── STATION/VIADUCT VERTICAL ALIGNMENT ────────────────────
+    // ── STATIONS ON VIADUCTS ──────────────────────────────────
+    // The owner's rule since 2026-12-23: tags decide, `layer` first.
+    // A station that a viaduct runs through stands at 8 blocks per
+    // `layer` of its own; the tracks keep theirs and pass through it.
+    // What follows is why every OTHER building stays on the ground.
     // OSM `layer` is a STACKING-ORDER hint, never an altitude.
     // Three real Hyderabad cases proved it:
     //  - viaduct crossings: Line 2 layer=4 crosses Line 3 layer=2
@@ -627,7 +626,7 @@ public class OsmStructureGenerator {
     // Evidence rule: a building sits ON THE GROUND unless
     // something physical proves elevation:
     //  1. transportation building + a rail viaduct passing
-    //     through its footprint -> snap to that track's deck;
+    //     through its footprint -> its own layer, see above;
     //  2. explicit min_height / min_level -> handled separately
     //     via minHeightBlocks() (real vertical data, kept);
     //  3. otherwise -> ground. layer alone is never evidence.
@@ -687,17 +686,13 @@ public class OsmStructureGenerator {
                 if(d<bestD){bestD=d;best=b;}
             }
             if(best!=null){
-                int snapped=OsmLayerRules
-                    .effectiveBridgeLayer(best.layer)
-                    *BRIDGE_HEIGHT;
+                int raised=Math.min(5,s.layer)*BRIDGE_HEIGHT;
                 if(alignLogged.add(s.osmId))
-                    LOGGER.info("STATION ALIGN: building {} "
-                        +"(layer={}) snapped to rail viaduct {} "
-                        +"(layer={}, deck offset {}) — layer "
-                        +"tags are stacking hints, track wins",
-                        s.osmId,s.layer,
-                        best.osmId,best.layer,snapped);
-                return snapped;
+                    LOGGER.info("STATION: building {} stands at its layer {} "
+                        +"(offset {}), viaduct {} (layer {}) runs through it",
+                        s.osmId,s.layer,raised,
+                        best.osmId,best.layer);
+                return raised;
             }
         }
         // No physical evidence of elevation: ground it.
@@ -708,53 +703,6 @@ public class OsmStructureGenerator {
                 s.osmId,s.layer);
         return 0;
     }
-
-    private double getAdjustedDistFromEnd(
-            double dfn,
-            OsmStructureIndex.OsmStructure bridge,
-            List<OsmStructureIndex.OsmStructure>
-            allBridges){
-        int bLayer=OsmLayerRules
-            .effectiveBridgeLayer(bridge.layer);
-        if(bLayer<=1)return dfn;
-        for(OsmStructureIndex.OsmStructure other:
-                allBridges){
-            if(other.osmId==bridge.osmId)continue;
-            int oLayer=OsmLayerRules
-                .effectiveBridgeLayer(other.layer);
-            if(oLayer>=bLayer)continue;
-            OsmStructureIndex.OsmNode bStart=
-                bridge.startNode();
-            OsmStructureIndex.OsmNode bEnd=
-                bridge.endNode();
-            OsmStructureIndex.OsmNode oStart=
-                other.startNode();
-            OsmStructureIndex.OsmNode oEnd=
-                other.endNode();
-            if(bStart==null||bEnd==null
-                    ||oStart==null||oEnd==null)
-                continue;
-            double dSS=haversineMeters(
-                bStart.lat,bStart.lon,
-                oStart.lat,oStart.lon);
-            double dSE=haversineMeters(
-                bStart.lat,bStart.lon,
-                oEnd.lat,oEnd.lon);
-            double dES=haversineMeters(
-                bEnd.lat,bEnd.lon,
-                oStart.lat,oStart.lon);
-            double dEE=haversineMeters(
-                bEnd.lat,bEnd.lon,
-                oEnd.lat,oEnd.lon);
-            double minEndDist=Math.min(
-                Math.min(dSS,dSE),
-                Math.min(dES,dEE));
-            if(minEndDist<LAYER_END_SEPARATION_M)
-                return Math.max(dfn,
-                    LAYER_END_SEPARATION_M
-                    -minEndDist);
-        }
-        return dfn;}
 
     // ================================================================
     // CHUNK VALIDITY CHECK
@@ -843,49 +791,62 @@ public boolean generateStructuresFromList(
 
     List<OsmStructureIndex.OsmStructure>
         roads=new ArrayList<>(),
+        roadTunnels=new ArrayList<>(),
         bridges=new ArrayList<>(),
         railways=new ArrayList<>(),
+        railTunnels=new ArrayList<>(),
+        canalTunnels=new ArrayList<>(),
+        allBuriedTunnels=new ArrayList<>(),
         surfaceWays=new ArrayList<>(),
         stepWays=new ArrayList<>(),
-        buriedRoutes=new ArrayList<>(),
-        buriedBuildings=new ArrayList<>(),
-        buriedFeatures=new ArrayList<>(),
         fullBuildings=new ArrayList<>(),
         buildingParts=new ArrayList<>(),
         aboveGroundBuildings=new ArrayList<>(),
         piers=new ArrayList<>();
 
-    for(OsmStructureIndex.OsmStructure s:structures){
-        if(isBuriedRoute(s)){buriedRoutes.add(s);continue;}
-        if(isBuriedBarrierFeature(s)){buriedFeatures.add(s);continue;}
+    for(OsmStructureIndex.OsmStructure s:structures)
         switch(s.type){
             case ROAD,FOOTWAY,CYCLEWAY->{
                 if(s.indoorUpperLevel)break;
-                roads.add(s);
-                surfaceWays.add(s);
-                if(isStepsWay(s))stepWays.add(s);}
+                if(s.tunnel||s.underground){
+                    roadTunnels.add(s);
+                    allBuriedTunnels.add(s);
+                }else{
+                    roads.add(s);
+                    surfaceWays.add(s);
+                    if(isStepsWay(s))stepWays.add(s);}}
             case BRIDGE->{
                 bridges.add(s);
                 surfaceWays.add(s);}
             case RAILWAY->{
                 if(s.indoorUpperLevel)break;
-                railways.add(s);
-                surfaceWays.add(s);}
+                if(s.tunnel||s.underground){
+                    railTunnels.add(s);
+                    allBuriedTunnels.add(s);
+                }else{
+                    railways.add(s);
+                    surfaceWays.add(s);}}
+            case CANAL_TUNNEL->{
+                canalTunnels.add(s);
+                allBuriedTunnels.add(s);}
             case BUILDING->{
-                if(s.underground){buriedBuildings.add(s);break;}
-                if(hasBasement(s))buriedBuildings.add(s);
                 fullBuildings.add(s);
-                aboveGroundBuildings.add(s);}
+                if(!s.underground)
+                    aboveGroundBuildings.add(s);}
             case BUILDING_PART->{
-                if(s.underground){buriedBuildings.add(s);break;}
-                if(hasBasement(s))buriedBuildings.add(s);
                 buildingParts.add(s);
-                aboveGroundBuildings.add(s);}
+                if(!s.underground)
+                    aboveGroundBuildings.add(s);}
             case PIER->piers.add(s);
             default->{}
         }
 
-    }
+    // Promote untagged open-air tunnel entrance stairs (highway=steps with no
+    // tunnel/level/layer tag whose start or end node touches a buried tunnel).
+    promoteUntaggedTunnelEntranceStairs(
+        roads,surfaceWays,stepWays,
+        roadTunnels,allBuriedTunnels);
+
     List<DoorPorch> doorPorches=new ArrayList<>();
     activeChunkBuildings.set(aboveGroundBuildings);
     activeChunkRailways.set(railways);
@@ -896,6 +857,8 @@ public boolean generateStructuresFromList(
     double[][] geoLat=new double[16][16];
     double[][] geoLon=new double[16][16];
     int[][] solidYs=new int[16][16];
+    int[][] rawTunnelYs=new int[16][16];
+    int[][] tunnelSurfYs=new int[16][16];
     int[][] bridgeYs=new int[16][16];
     boolean[][] validCell=new boolean[16][16];
 
@@ -915,11 +878,22 @@ public boolean generateStructuresFromList(
             solidYs[lx][lz]=findSolidGround(
                 chunk,pos,cx+lx,cz+lz,
                 col.surfaceY);
+            rawTunnelYs[lx][lz]=
+                findNaturalTunnelDatumY(
+                    chunk,pos,cx+lx,cz+lz,
+                    col.surfaceY);
             bridgeYs[lx][lz]=findWaterSurface(
                 chunk,pos,cx+lx,cz+lz,
                 Math.max(col.surfaceY,
                     solidYs[lx][lz]));
             validCell[lx][lz]=true;}
+
+    // Exact cross-chunk 1-Lipschitz lower envelope ([-20..35]x[-20..35] halo)
+    // so steep riverbanks (e.g. Blackwall Tunnel at the Thames) step down by at
+    // most 1 block per horizontal block EVEN ACROSS 16x16 chunk boundaries.
+    computeCrossChunkTunnelSurfYs(level,chunk,pos,
+        cx,cz,validCell,rawTunnelYs,tunnelSurfYs,
+        !allBuriedTunnels.isEmpty());
 
     // ── WATER COLUMNS ─────────────────────────────────────
     // Water above solid ground is a real river/lake/ocean
@@ -946,20 +920,23 @@ public boolean generateStructuresFromList(
 
     // ── BRIDGES + PIERS (allowed on water) ────────────────
     beginAttributionCapture();
+    int[][] streetYs=solidYs;
     if(config.bridges){
         if(!isChunkValid(chunk))return false;
+        OsmBridgeBuilder.Chunk spans=bridgesOf(cx,cz,structures);
+        activeChunkBridges.set(spans);
+        if(spans.any())streetYs=new int[16][16];
+        // built with the bridge they lead to
+        roads.removeIf(spans::owns);
+        railways.removeIf(spans::owns);
         for(int lx=0;lx<16;lx++)
             for(int lz=0;lz<16;lz++){
+                if(spans.any())
+                    streetYs[lx][lz]=spans.ground(lx,lz,solidYs[lx][lz]);
                 if(!validCell[lx][lz])continue;
-                for(OsmStructureIndex.OsmStructure
-                        s:bridges){
-                    activeStructure.set(s);
-                    placeBridge(chunk,pos,
-                        cx+lx,cz+lz,
-                        bridgeYs[lx][lz],s,
-                        geoLat[lx][lz],
-                        geoLon[lx][lz],
-                        roads,railways,bridges);}
+                if(spans.any())
+                    placeBridges(chunk,pos,spans,
+                        cx+lx,cz+lz,solidYs[lx][lz],5);
                 for(OsmStructureIndex.OsmStructure
                         s:piers){
                     activeStructure.set(s);
@@ -970,10 +947,44 @@ public boolean generateStructuresFromList(
                         geoLat[lx][lz],
                         geoLon[lx][lz]);}}}
 
-    // Ground structures skip water columns.
+    // ── UNDERGROUND TUNNELS, SUBWAYS & PORTALS ────────────
+    // Unified shallowest-first pass so layer=-1 concourses/underpasses
+    // always carve before layer=-2/-3 bores, and per-column carved-bore
+    // headroom is protected across road, rail, and canal tunnels alike.
+    boolean[][] openPortalCell=new boolean[16][16];
+    List<OsmStructureIndex.OsmStructure> orderedBuried=
+        buildOrderedBuriedTunnels(
+            roadTunnels,railTunnels,canalTunnels);
+    if(!orderedBuried.isEmpty()){
+        if(!isChunkValid(chunk))return false;
+        BitSet colCarved=new BitSet(512);
+        activeColumnCarvedBore.set(colCarved);
+        try{
+            for(int lx=0;lx<16;lx++)
+                for(int lz=0;lz<16;lz++){
+                    if(!validCell[lx][lz])continue;
+                    colCarved.clear();
+                    for(OsmStructureIndex.OsmStructure
+                            s:orderedBuried){
+                        activeStructure.set(s);
+                        if(placeUnifiedTunnel(chunk,pos,
+                                cx+lx,cz+lz,
+                                tunnelSurfYs[lx][lz],
+                                waterCell[lx][lz],s,
+                                geoLat[lx][lz],
+                                geoLon[lx][lz],
+                                allBuriedTunnels,
+                                surfaceWays))
+                            openPortalCell[lx][lz]=true;}}
+        }finally{
+            activeColumnCarvedBore.remove();
+        }}
+
+    // Ground structures skip water and open tunnel portal cuts.
     for(int lx=0;lx<16;lx++)
         for(int lz=0;lz<16;lz++)
-            if(waterCell[lx][lz])
+            if(waterCell[lx][lz]
+                    ||openPortalCell[lx][lz])
                 validCell[lx][lz]=false;
 
     // ── BUILDINGS ─────────────────────────────────────────
@@ -983,29 +994,30 @@ public boolean generateStructuresFromList(
             for(int lz=0;lz<16;lz++){
                 if(!validCell[lx][lz])continue;
                 final int flx=lx,flz=lz;
-                boolean underBridge=
-                    isUnderBridgeZone(
-                        geoLat[flx][flz],
-                        geoLon[flx][flz],
-                        bridges);
-                boolean hasParts=
+                // lowest floor of the parts here; a building below that floor still stands under them
+                double partFloor=
                     buildingParts.stream()
-                    .anyMatch(p->p.containsPoint(
+                    .filter(p->!p.underground
+                        &&p.containsPoint(
                             geoLat[flx][flz],
-                            geoLon[flx][flz]));
+                            geoLon[flx][flz]))
+                    .mapToDouble(p->p.minHeight)
+                    .min().orElse(-1);
                 for(OsmStructureIndex.OsmStructure
                         s:fullBuildings){
-                    if(underBridge
-                            &&!isTransportationBuilding(s))
+                    if(!fitsUnderBridge(s,cx+lx,cz+lz,
+                            solidYs[lx][lz]))
                         continue;
-                    if(!hasParts){
+                    if(partFloor<0||s.height>0&&partFloor>=s.height){
                         activeStructure.set(s);
-                        placeBuilding(chunk,pos,
-                            cx+lx,cz+lz,
-                            solidYs[lx][lz],s,
-                            geoLat[lx][lz],
-                            geoLon[lx][lz],roads,
-                            bridges);}}}}
+                        if(placeBuilding(chunk,pos,
+                                cx+lx,cz+lz,
+                                solidYs[lx][lz],s,
+                                geoLat[lx][lz],
+                                geoLon[lx][lz],roads,
+                                bridges))
+                            joinBridge(chunk,pos,cx+lx,cz+lz,
+                                solidYs[lx][lz],s);}}}}
 
     if(config.buildings){
         if(!isChunkValid(chunk))return false;
@@ -1024,31 +1036,34 @@ public boolean generateStructuresFromList(
         });
         for(int lx=0;lx<16;lx++)
             for(int lz=0;lz<16;lz++){
-                if(!validCell[lx][lz])continue;
-                boolean underBridge=
-                    isUnderBridgeZone(
-                        geoLat[lx][lz],
-                        geoLon[lx][lz],bridges);
+                // what hangs in the air may hang over a river as well
+                boolean overWater=waterCell[lx][lz]&&!openPortalCell[lx][lz];
+                if(!validCell[lx][lz]&&!overWater)continue;
                 final double cellLat=geoLat[lx][lz];
                 final double cellLon=geoLon[lx][lz];
                 boolean hasGroundPartOrHull=
                     buildingParts.stream()
-                        .anyMatch(p->p.minHeightBlocks()==0
+                        .anyMatch(p->!p.underground
+                            &&p.minHeightBlocks()==0
                             &&p.containsPoint(cellLat,cellLon))
                     ||fullBuildings.stream()
-                        .anyMatch(fb->fb.containsPoint(cellLat,cellLon));
+                        .anyMatch(fb->!fb.underground
+                            &&fb.containsPoint(cellLat,cellLon));
                 for(OsmStructureIndex.OsmStructure
                         s:buildingParts){
-                    if(underBridge
-                            &&!isTransportationBuilding(s))
+                    if(overWater&&s.minHeightBlocks()<3
+                            ||!fitsUnderBridge(s,cx+lx,cz+lz,
+                                solidYs[lx][lz]))
                         continue;
                     activeStructure.set(s);
-                    placeBuildingPart(chunk,pos,
-                        cx+lx,cz+lz,
-                        solidYs[lx][lz],s,
-                        cellLat,cellLon,roads,
-                        bridges,
-                        hasGroundPartOrHull);}}}
+                    if(placeBuildingPart(chunk,pos,
+                            cx+lx,cz+lz,
+                            solidYs[lx][lz],s,
+                            cellLat,cellLon,roads,
+                            bridges,
+                            hasGroundPartOrHull))
+                        joinBridge(chunk,pos,cx+lx,cz+lz,
+                            solidYs[lx][lz],s);}}}
 
     // ── ROADS & SURFACE/ELEVATED STAIRS ───────────────────
     if(config.roads){
@@ -1058,7 +1073,7 @@ public boolean generateStructuresFromList(
                 if(!validCell[lx][lz])continue;
                 placeRoadNearest(chunk,pos,
                     cx+lx,cz+lz,
-                    solidYs[lx][lz],roads,bridges,
+                    streetYs[lx][lz],roads,bridges,
                     geoLat[lx][lz],
                     geoLon[lx][lz]);}
         if(!stepWays.isEmpty()){
@@ -1070,7 +1085,7 @@ public boolean generateStructuresFromList(
                         activeStructure.set(st);
                         placeSurfaceSteps(chunk,pos,
                             cx+lx,cz+lz,lx,lz,
-                            solidYs,st,bridges,
+                            streetYs,st,bridges,
                             surfaceWays,
                             geoLat[lx][lz],
                             geoLon[lx][lz]);}}}}
@@ -1091,8 +1106,8 @@ public boolean generateStructuresFromList(
                     activeStructure.set(s);
                     placeRailway(chunk,pos,
                         cx+lx,cz+lz,
-                        solidYs[lx][lz],s,bridges,
-                        surfaceWays,
+                        streetYs[lx][lz],s,bridges,
+                        allBuriedTunnels,surfaceWays,
                         waterCell[lx][lz],
                         geoLat[lx][lz],
                         geoLon[lx][lz]);}}}
@@ -1116,7 +1131,7 @@ public boolean generateStructuresFromList(
                         processNonBuilding(
                             chunk,pos,
                             cx+lx,cz+lz,
-                            solidYs[lx][lz],s,
+                            streetYs[lx][lz],s,
                             geoLat[lx][lz],
                             geoLon[lx][lz],
                             roads,bridges,railways);}
@@ -1134,6 +1149,7 @@ public boolean generateStructuresFromList(
                     case BUILDING,BUILDING_PART,
                          BRIDGE,ROAD,FOOTWAY,
                          CYCLEWAY,RAILWAY,PIER,
+                         CANAL_TUNNEL,
                          STREET_LAMP,NODE_FEATURE,
                          GARDEN,PARK,FARMLAND,FOREST,
                          MEADOW,PARKING,SAND,ROCK,
@@ -1144,7 +1160,7 @@ public boolean generateStructuresFromList(
                         processNonBuilding(
                             chunk,pos,
                             cx+lx,cz+lz,
-                            solidYs[lx][lz],s,
+                            streetYs[lx][lz],s,
                             geoLat[lx][lz],
                             geoLon[lx][lz],
                             roads,bridges,railways);}}
@@ -1156,7 +1172,7 @@ public boolean generateStructuresFromList(
                         processNonBuilding(
                             chunk,pos,
                             cx+lx,cz+lz,
-                            solidYs[lx][lz],s,
+                            streetYs[lx][lz],s,
                             geoLat[lx][lz],
                             geoLon[lx][lz],
                             roads,bridges,railways);}
@@ -1174,56 +1190,32 @@ public boolean generateStructuresFromList(
                 for(OsmStructureIndex.OsmStructure s:
                         structures){
                     if(s.underground||s.indoorUpperLevel)continue;
+                    if(coveredByBridge(s,cx+lx,cz+lz,streetYs[lx][lz]))continue;
                     if(s.type==OsmStructureIndex.StructureType.STREET_LAMP){
                         activeStructure.set(s);
                         placeStreetLamp(chunk,pos,
                             cx+lx,cz+lz,
-                            solidYs[lx][lz],s,
+                            streetYs[lx][lz],s,
                             geoLat[lx][lz],
                             geoLon[lx][lz]);
                     }else if(s.type==OsmStructureIndex.StructureType.NODE_FEATURE){
                         activeStructure.set(s);
                         placeNodeFeature(chunk,pos,
                             cx+lx,cz+lz,
-                            solidYs[lx][lz],s,
+                            streetYs[lx][lz],s,
                             geoLat[lx][lz],
                             geoLon[lx][lz],
                             roads,railways);}}}}
 
     if(!isChunkValid(chunk))return false;
     enforceChunkInvariants(chunk, pos, cx, cz, solidYs, validCell);
-    buriedRoutes.sort(Comparator.comparingLong(s->s.osmId));
-    var routeBatch=new RouteBatch();
-    for(var s:buriedRoutes){
-        activeStructure.set(s);
-        var profile=routeWork(s,structures,routeBatch);
-        for(int x=0;x<16;x++)for(int z=0;z<16;z++)if(validCell[x][z])
-            routeColumn(chunk,pos,s,profile,routeBatch,cx+x,cz+z,solidYs[x][z],geoLat[x][z],geoLon[x][z]);
-    }
-    buriedBuildings.sort(java.util.Comparator.comparingInt(s->
-        s.type==OsmStructureIndex.StructureType.BUILDING_PART?1:0));
-    if(config.buildings)for(var s:buriedBuildings){
-        activeStructure.set(s);
-        var plan=buriedPlan(s,structures);
-        for(int x=0;x<16;x++)for(int z=0;z<16;z++)if(validCell[x][z])
-            buriedColumn(chunk,pos,s,plan,structures,routeBatch,cx+x,cz+z,solidYs[x][z],geoLat[x][z],geoLon[x][z]);
-    }
-    for(var s:buriedFeatures)if(isBuriedFeatureEnabled(s)){
-        activeStructure.set(s);
-        for(int x=0;x<16;x++)for(int z=0;z<16;z++)if(validCell[x][z])
-            buriedBarrierColumn(chunk,pos,s,solidYs[x][z],cx+x,cz+z,geoLat[x][z],geoLon[x][z]);
-    }
-    // Building shells are placed after routes and can accidentally put a floor or
-    // wall back through a passage. Repair each route core last so later shell writes
-    // cannot block or erase its tunnel floor, track, water, or mapped stair treads.
-    repairBuriedRoutesInChunk(chunk,pos,cx,cz,solidYs,geoLat,geoLon,validCell,structures,routeBatch);
-    finishUndergroundLighting(chunk,routeBatch);
     completePlacement=true;
     return true;
     }finally{
         commitAttributionCapture(level, chunk.getPos(), completePlacement);
         activeChunkBuildings.remove();
         activeChunkRailways.remove();
+        activeChunkBridges.remove();
         activeChunkDoorPorches.remove();}
 }
 
@@ -1405,6 +1397,9 @@ public boolean generateStructuresFromList(
         pos.set(bx,y,bz);
         BlockState state=chunk.getBlockState(pos);
         if(!state.isAir()&&!isWaterBlock(state)){
+            // a pier or a tower that stands here already is not the ground
+            OsmBridgeBuilder.Chunk spans=activeChunkBridges.get();
+            if(spans!=null&&spans.touches(bx&15,bz&15))return y;
             while(y+1<=maxY){
                 pos.set(bx,y+1,bz);
                 BlockState above=chunk.getBlockState(pos);
@@ -1415,7 +1410,8 @@ public boolean generateStructuresFromList(
                 if(isBuildingBlock(above)
                     ||isRoadBlock(above)
                     ||isBridgeDeckBlock(above)
-                    ||isPlacedBarrierOrFoliage(above))
+                    ||isPlacedBarrierOrFoliage(above)
+                    ||above.getBlock() instanceof net.minecraft.world.level.block.SlabBlock)
                     break;
                 y++;}
             return y;}
@@ -1426,7 +1422,60 @@ public boolean generateStructuresFromList(
                 return y;}
         return surfaceY;}
 
+    /**
+     * Pure terrain/riverbed datum for underground tunnels:
+     * returns {@code demSurfaceY} on dry land (100% immune to surface walls,
+     * monuments, buildings, caves, and async-refill order) and drops to the
+     * solid riverbed ONLY when real water sits in the column above.
+     */
+    private int findNaturalTunnelDatumY(
+            ChunkAccess chunk,
+            BlockPos.MutableBlockPos pos,
+            int bx,int bz,int demSurfaceY){
+        int minY=chunk.getMinBuildHeight();
+        int maxY=chunk.getMaxBuildHeight()-2;
+        int clampedDem=Math.max(minY,
+            Math.min(maxY,demSurfaceY));
+        int startY=Math.max(minY,
+            Math.min(maxY,demSurfaceY+4));
+        int floorScanMin=Math.max(minY,
+            demSurfaceY-45);
+        boolean sawWater=false;
+        int dryGroundBlocks=0;
+        for(int y=startY;y>=floorScanMin;y--){
+            pos.set(bx,y,bz);
+            BlockState bs=chunk.getBlockState(pos);
+            if(isWaterBlock(bs)){
+                sawWater=true;
+            }else if(!bs.isAir()
+                    &&!bs.is(Blocks.CAVE_AIR)
+                    &&!bs.is(Blocks.VOID_AIR)
+                    &&!bs.is(Blocks.SEAGRASS)
+                    &&!bs.is(Blocks.TALL_SEAGRASS)
+                    &&!bs.is(Blocks.KELP)
+                    &&!bs.is(Blocks.KELP_PLANT)){
+                if(sawWater){
+                    return y;
+                }
+                // Once >= 3 solid dry earth/stone/road blocks sit ABOVE any water,
+                // this column is dry land — stop immediately so flooded underground
+                // cave aquifers (e.g. Y=40 under Bank Station) are never mistaken
+                // for a surface riverbed! Bridges/foliage above water are skipped.
+                if(!isBridgeDeckBlock(bs)
+                        &&!isPlacedBarrierOrFoliage(bs)
+                        &&!isBuildingBlock(bs)){
+                    if(++dryGroundBlocks>=3){
+                        return clampedDem;
+                    }
+                }
+            }}
+        return clampedDem;}
 
+    /**
+     * Cross-chunk halo radius (blocks) for the 1-Lipschitz riverbed lower envelope.
+     * Covers any riverbank/harbour drop up to 20 blocks across 16x16 chunk borders.
+     */
+    private static final int TUNNEL_HALO = 20;
 
     private ChunkAccess resolveHaloChunk(
             net.minecraft.world.level.LevelAccessor level,
@@ -1444,9 +1493,134 @@ public boolean generateStructuresFromList(
         }catch(Exception ignored){}
         return null;}
 
+    private int fallbackUnloadedTunnelDatumY(
+            ChunkAccess refChunk,int wx,int wz){
+        TerraDensityFunctions.TerrainColumn col=
+            tdf.classify(wx,wz);
+        int y=col.surfaceY;
+        if(col.type!=TerraDensityFunctions
+                .TerrainType.LAND){
+            y=Math.min(y,
+                TerraDensityFunctions.SEA_LEVEL-8);
+        }else if(col.waterBody!=null){
+            y=col.surfaceY-8;
+        }
+        return Math.max(refChunk.getMinBuildHeight(),
+            Math.min(refChunk.getMaxBuildHeight()-2,y));}
 
+    private void computeCrossChunkTunnelSurfYs(
+            net.minecraft.world.level.LevelAccessor level,
+            ChunkAccess chunk,
+            BlockPos.MutableBlockPos pos,
+            int cx,int cz,
+            boolean[][] validCell,
+            int[][] rawTunnelYs,
+            int[][] tunnelSurfYs,
+            boolean hasBuriedTunnels){
+        if(!hasBuriedTunnels){
+            for(int lx=0;lx<16;lx++)
+                System.arraycopy(
+                    rawTunnelYs[lx],0,
+                    tunnelSurfYs[lx],0,16);
+            return;}
+        final int H=TUNNEL_HALO;
+        final int span=16+2*H;
+        final int chX=chunk.getPos().x;
+        final int chZ=chunk.getPos().z;
 
+        // Cache 5x5 neighbor chunks (dx, dz in -2..+2 covers [-32..47])
+        ChunkAccess[][] nb=new ChunkAccess[5][5];
+        for(int dx=-2;dx<=2;dx++)
+            for(int dz=-2;dz<=2;dz++)
+                nb[dx+2][dz+2]=resolveHaloChunk(
+                    level,chunk,chX+dx,chZ+dz);
 
+        int[][] haloRaw=new int[span][span];
+        final int INF=Integer.MAX_VALUE/4;
+        for(int gx=-H;gx<16+H;gx++){
+            int wx=cx+gx;
+            int nbx=(wx>>4)-chX+2;
+            for(int gz=-H;gz<16+H;gz++){
+                if(gx>=0&&gx<16&&gz>=0&&gz<16){
+                    haloRaw[gx+H][gz+H]=
+                        validCell[gx][gz]
+                            ?rawTunnelYs[gx][gz]:INF;
+                    continue;}
+                int wz=cz+gz;
+                int nbz=(wz>>4)-chZ+2;
+                ChunkAccess target=(nbx>=0&&nbx<5
+                        &&nbz>=0&&nbz<5)
+                    ?nb[nbx][nbz]:null;
+                if(target!=null){
+                    int demY=tdf.classify(wx,wz).surfaceY;
+                    haloRaw[gx+H][gz+H]=
+                        findNaturalTunnelDatumY(
+                            target,pos,wx,wz,demY);
+                }else{
+                    haloRaw[gx+H][gz+H]=
+                        fallbackUnloadedTunnelDatumY(
+                            chunk,wx,wz);}}}
+
+        applyHaloLipschitzEnvelope(
+            H,haloRaw,rawTunnelYs,validCell,tunnelSurfYs);}
+
+    /**
+     * Exact 1-Lipschitz lower envelope over a {@code (16 + 2*H) x (16 + 2*H)} halo grid,
+     * guaranteeing {@code |tunnelSurfYs(x,z) - tunnelSurfYs(x',z')| <= |x-x'| + |z-z'|}
+     * seamlessly across {@code 16x16} chunk borders.
+     */
+    public static void applyHaloLipschitzEnvelope(
+            int H,
+            int[][] haloRaw,
+            int[][] rawTunnelYs,
+            boolean[][] validCell,
+            int[][] tunnelSurfYs){
+        final int INF=Integer.MAX_VALUE/4;
+        for(int lx=0;lx<16;lx++)
+            for(int lz=0;lz<16;lz++){
+                if(!validCell[lx][lz])continue;
+                int best=rawTunnelYs[lx][lz];
+                for(int gx=-H;gx<16+H;gx++){
+                    int dx=Math.abs(lx-gx);
+                    int[] colArr=haloRaw[gx+H];
+                    for(int gz=-H;gz<16+H;gz++){
+                        int raw=colArr[gz+H];
+                        if(raw>=INF)continue;
+                        int cand=raw+dx+Math.abs(lz-gz);
+                        if(cand<best)best=cand;}}
+                tunnelSurfYs[lx][lz]=best;}}
+
+    private int smoothedSingleTunnelDatumY(
+            ChunkAccess chunk,
+            BlockPos.MutableBlockPos pos,
+            int bx,int bz,int demSurfaceY){
+        net.minecraft.world.level.LevelAccessor level=
+            chunk instanceof LevelChunk lc
+                ?lc.getLevel():null;
+        final int H=TUNNEL_HALO;
+        final int chX=chunk.getPos().x;
+        final int chZ=chunk.getPos().z;
+        int best=findNaturalTunnelDatumY(
+            chunk,pos,bx,bz,demSurfaceY);
+        for(int dx=-H;dx<=H;dx++){
+            int wx=bx+dx;
+            int adx=Math.abs(dx);
+            int maxDz=H-adx;
+            for(int dz=-maxDz;dz<=maxDz;dz++){
+                int dist=adx+Math.abs(dz);
+                if(dist==0)continue;
+                int wz=bz+dz;
+                ChunkAccess nb=resolveHaloChunk(
+                    level,chunk,wx>>4,wz>>4);
+                int raw=(nb!=null)
+                    ?findNaturalTunnelDatumY(
+                        nb,pos,wx,wz,
+                        tdf.classify(wx,wz).surfaceY)
+                    :fallbackUnloadedTunnelDatumY(
+                        chunk,wx,wz);
+                int cand=raw+dist;
+                if(cand<best)best=cand;}}
+        return best;}
 
     private int findWaterSurface(ChunkAccess chunk,
             BlockPos.MutableBlockPos pos,
@@ -1644,974 +1818,30 @@ public boolean generateStructuresFromList(
     // BUILDING PLACEMENT
     // ================================================================
 
-    private static boolean usesArchedTunnel(OsmStructureIndex.OsmStructure s){
-        if(s==null)return false;
-        return switch(s.tunnelShape){
-            case ARCHED_ROAD,UNDERWATER_TUBE,SUBWAY_TUBE,RAIL_HORSESHOE,PEDESTRIAN_SUBWAY,CANAL_TUNNEL -> true;
-            default -> false;
-        };
-    }
-    static boolean isBuriedRoute(OsmStructureIndex.OsmStructure s){
-        if(!s.underground)return false;
-        return switch(s.type){
-            case ROAD,FOOTWAY,CYCLEWAY,RAILWAY,PLATFORM,BURIED_WATERWAY -> true;
-            default -> false;
-        };
-    }
-    static boolean isBuriedBarrierFeature(OsmStructureIndex.OsmStructure s){
-        if(s==null || !s.underground)return false;
-        return switch(s.type){
-            case WALL,FENCE,BARRIER,HEDGE -> true;
-            default -> false;
-        };
-    }
-    private boolean isBuriedFeatureEnabled(OsmStructureIndex.OsmStructure s){
-        return switch(s.type){
-            case WALL,FENCE,BARRIER -> config.walls;
-            case HEDGE -> config.gardens;
-            default -> false;
-        };
-    }
-    private record RouteProfile(UndergroundRoute.Kind kind,double band,double radius,
-            double[] lat,double[] lon,int[] ground,OsmStructureIndex.OsmStructure host,UndergroundSteps landings){
-        RouteProfile(UndergroundRoute.Kind kind,double band,double radius,double[] lat,double[] lon,
-                int[] ground,OsmStructureIndex.OsmStructure host){this(kind,band,radius,lat,lon,ground,host,null);}
-    }
-    private final java.util.Map<OsmStructureIndex.OsmStructure,RouteProfile> routeProfiles=
-        java.util.Collections.synchronizedMap(new java.util.WeakHashMap<>());
-    private RouteProfile routeProfile(OsmStructureIndex.OsmStructure s){
-        var cached=routeProfiles.get(s);
-        if(cached!=null)return cached;
-        int n=s.nodes.length; double band=UndergroundRoute.band(s.rawTags);
-        if(tdf==null || n<2 || band==0)return null;
-        var kind=switch(s.type){
-            case RAILWAY -> UndergroundRoute.Kind.RAIL;
-            case PLATFORM -> UndergroundRoute.Kind.PLATFORM;
-            case BURIED_WATERWAY -> UndergroundRoute.Kind.WATER;
-            case ROAD -> UndergroundRoute.Kind.ROAD;
-            default -> UndergroundRoute.Kind.PATH;
-        };
-        double radius=s.explicitWidth>0?Math.max(1,Math.min(12,s.explicitWidth/2)):kind.radius;
-        double[] lat=new double[n],lon=new double[n];int[] ground=new int[n];
-        for(int i=0;i<n;i++){
-            lat[i]=s.nodes[i].lat;lon[i]=s.nodes[i].lon;
-            double elev=tdf.getElevationInterpolated(lat[i],lon[i]);
-            if(!Double.isFinite(elev))return null;
-            ground[i]=TerraDensityFunctions.elevMetersToSurfaceY(elev,true);
-        }
-        var plan=new RouteProfile(kind,band,radius,lat,lon,ground,null);
-        synchronized(routeProfiles){return routeProfiles.computeIfAbsent(s,k->plan);}
-    }
-    // Keep the terrain profile context-free. A live refresh may see a different
-    // building list than the original chunk pass, so never cache a global choice.
-    private RouteProfile contextRoute(OsmStructureIndex.OsmStructure s,
-            List<OsmStructureIndex.OsmStructure> nearby){
-        var route=baseContextRoute(s,nearby);
-        if(route!=null && route.kind()==UndergroundRoute.Kind.PATH && !s.isArea && "steps".equals(s.rawTags.get("highway")))
-            return stairContext(s,route,nearby);
-        if(route==null || route.kind()!=UndergroundRoute.Kind.PATH || route.host()!=null
-                || s.isArea || "steps".equals(s.subType) || !config.buildings)return route;
-        UndergroundLinks.Junctions joins=null;
-        for(var peer:nearby){
-            if(peer==s || !peer.underground || peer.isArea || "steps".equals(peer.subType)
-                    || (peer.type!=OsmStructureIndex.StructureType.FOOTWAY && peer.type!=OsmStructureIndex.StructureType.CYCLEWAY)
-                    || peer.maxLat<s.minLat || peer.minLat>s.maxLat || peer.maxLon<s.minLon || peer.minLon>s.maxLon)continue;
-            for(int i=0;i<s.nodes.length;i++){
-                var node=s.nodes[i];if(node.nodeId<=0)continue;
-                for(var other:peer.nodes)if(other.nodeId==node.nodeId){
-                    // Only a directly connected room floor can anchor a junction. No recursive propagation.
-                    var q=baseContextRoute(peer,nearby);
-                    if(q==null || q.host()==null || q.band()!=route.band())break;
-                    var room=buriedPlans.get(q.host());
-                    if(room==null || !UndergroundPlan.sharesFloor(room.bands(),new double[]{route.band()}))break;
-                    if(joins==null)joins=new UndergroundLinks.Junctions(route.ground());
-                    joins.anchor(i,room.ground());break;
-                }
-            }
-        }
-        if(joins==null)return route;
-        var adjusted=joins.resolve(route.ground(),route.lat(),route.lon());
-        return new RouteProfile(route.kind(),route.band(),route.radius(),route.lat(),route.lon(),adjusted,null);
-    }
-    private RouteProfile stairContext(OsmStructureIndex.OsmStructure s,RouteProfile route,
-            List<OsmStructureIndex.OsmStructure> nearby){
-        int last=s.nodes.length-1;
-        long firstId=s.nodes[0].nodeId,lastId=s.nodes[last].nodeId;
-        var a=new UndergroundSteps.Landing();var b=new UndergroundSteps.Landing();
-        for(var peer:nearby){
-            if(peer==s || !peer.underground || peer.isArea || peer.rawTags==null
-                    || "steps".equals(peer.rawTags.get("highway"))
-                    || (peer.type!=OsmStructureIndex.StructureType.FOOTWAY && peer.type!=OsmStructureIndex.StructureType.CYCLEWAY))continue;
-            double mapped=UndergroundRoute.mappedBand(peer.rawTags);
-            if(mapped==0)continue;
-            for(int i=0;i<peer.nodes.length;i++){
-                long id=peer.nodes[i].nodeId;
-                if(id<=0 || (id!=firstId && id!=lastId))continue;
-                var q=contextRoute(peer,nearby); // only non-stair paths; never follow a second flight
-                if(q!=null && q.band()==mapped)(id==firstId?a:b).add(mapped,q.ground()[i]);
-            }
-        }
-        var stairs=UndergroundSteps.connected(s.rawTags,a,b);
-        if(stairs==null)return route;
-        int[] ground=route.ground().clone();
-        if(a.band>0)ground[0]=a.ground;
-        if(b.band>0)ground[last]=b.ground;
-        double length=0;
-        for(int i=1;i<=last;i++)length+=UndergroundLinks.metres(route.lat()[i-1],route.lon()[i-1],route.lat()[i],route.lon()[i]);
-        if(stairs.plan(ground[0],ground[last],length)==null)return route;
-        return new RouteProfile(route.kind(),stairs.startBand(),route.radius(),route.lat(),route.lon(),ground,route.host(),stairs);
-    }
-    private RouteProfile baseContextRoute(OsmStructureIndex.OsmStructure s,
-            List<OsmStructureIndex.OsmStructure> nearby){
-        var route=routeProfile(s);
-        if(route==null)return null;
-        var stairs=UndergroundSteps.parse(s.rawTags);
-        double mapped=stairs==null?UndergroundRoute.mappedBand(s.rawTags):stairs.startBand();
-        if(mapped==0)return route;
-        OsmStructureIndex.OsmStructure best=null;
-        double smallest=Double.POSITIVE_INFINITY;
-        for(var b:nearby){
-            if((b.type!=OsmStructureIndex.StructureType.BUILDING
-                    && b.type!=OsmStructureIndex.StructureType.BUILDING_PART)
-                    || !b.isArea || b.nodes.length<3 || b.minLat>s.minLat || b.maxLat<s.maxLat
-                    || b.minLon>s.minLon || b.maxLon<s.maxLon)continue;
-            double size=(b.maxLat-b.minLat)*(b.maxLon-b.minLon);
-            if(size>smallest || (size==smallest && best!=null && b.osmId>=best.osmId))continue;
-            if(UndergroundRoute.associated(route.kind(),s.rawTags,b.subType,
-                    route.lat(),route.lon(),footprint(b))){best=b;smallest=size;}
-        }
-        boolean connected=false;
-        if(best==null && route.kind()==UndergroundRoute.Kind.PATH && route.band()!=mapped
-                && !s.isArea && !"steps".equals(s.subType) && !"no".equals(s.rawTags.get("indoor"))){
-            var evidence=new UndergroundLinks.FloorEvidence(mapped);
-            for(var other:nearby){
-                if(other==s || !other.underground || other.isArea || other.maxLat<s.minLat || other.minLat>s.maxLat
-                        || other.maxLon<s.minLon || other.minLon>s.maxLon
-                        || (other.type!=OsmStructureIndex.StructureType.FOOTWAY
-                            && other.type!=OsmStructureIndex.StructureType.CYCLEWAY))continue;
-                for(var n:s.nodes)if(n.nodeId>0)for(int i=0;i<other.nodes.length;i++){
-                    if(other.nodes[i].nodeId==n.nodeId)evidence.observe(n.nodeId,other.nodes[i].nodeId,
-                            other.rawTags,i==0,i==other.nodes.length-1);
-                }
-            }
-            connected=evidence.supports();
-        }
-        if(Boolean.getBoolean("terra.traceUnderground") && route.band()!=mapped)
-            LOGGER.info("[UndergroundContext] osm={} context={} host={} layerBand={} levelBand={} selected={}",
-                s.osmId,nearby.size(),best==null?0L:best.osmId,route.band(),mapped,
-                best==null && !connected?route.band():mapped);
-        if(best==null && !connected)return route;
-        int[] grade=route.ground();
-        if(best!=null && (best.underground || hasBasement(best))){
-            var plan=buriedPlan(best,nearby);
-            if(plan!=null){grade=new int[route.lat().length];java.util.Arrays.fill(grade,plan.ground());}
-        }
-        return new RouteProfile(route.kind(),mapped,
-                route.radius(),route.lat(),route.lon(),grade,best);
-    }
-    private record RouteLink(OsmStructureIndex.OsmStructure feature,RouteProfile profile,
-            long node,double lat,double lon,java.awt.geom.Area inside){}
-    private record RouteWork(RouteProfile profile,java.util.List<RouteLink> links,UndergroundGrade grade,UndergroundSteps.Flight flight,UndergroundCrossing crossing){}
-    private UndergroundGrade roadGrade(OsmStructureIndex.OsmStructure s,RouteProfile p,RouteBatch batch){
-        if(p.kind()!=UndergroundRoute.Kind.ROAD || s.isArea || !config.waterBodies)return null;
-        if(!batch.grades.containsKey(s))batch.grades.put(s,
-            UndergroundGrade.sample(p.lat(),p.lon(),p.ground(),p.radius(),tdf::undergroundBedY));
-        return batch.grades.get(s);
-    }
-    private UndergroundSteps.Flight stepFlight(OsmStructureIndex.OsmStructure s,RouteProfile p){
-        var stairs=p.landings()!=null?p.landings():p.kind()==UndergroundRoute.Kind.PATH && !s.isArea?UndergroundSteps.parse(s.rawTags):null;
-        UndergroundSteps.Flight flight=null;
-        if(stairs!=null){
-            double length=0;
-            for(int i=1;i<p.lat().length;i++)length+=UndergroundLinks.metres(
-                    p.lat()[i-1],p.lon()[i-1],p.lat()[i],p.lon()[i]);
-            flight=stairs.plan(p.ground()[0],p.ground()[p.ground().length-1],length);
-            if(flight==null && Boolean.getBoolean("terra.traceUnderground"))
-                LOGGER.info("[UndergroundSteps] unsuitable flight osm={} length={}",s.osmId,length);
-        }
-        return flight;
-    }
-    private static double landingBand(OsmStructureIndex.OsmStructure s,RouteProfile profile,long node){
-        var steps=profile.landings()!=null?profile.landings():UndergroundSteps.parse(s.rawTags);
-        if(steps==null)return profile.band();
-        if(s.nodes[0].nodeId==node)return steps.startBand();
-        if(s.nodes[s.nodes.length-1].nodeId==node)return steps.endBand();
-        return 0;
-    }
-    private RouteWork routeWork(OsmStructureIndex.OsmStructure s,
-            List<OsmStructureIndex.OsmStructure> nearby,RouteBatch batch){
-        var cached=batch.work.get(s);
-        if(cached!=null)return cached;
-        var p=batch.profiles.computeIfAbsent(s,k->contextRoute(k,nearby));
-        if(p==null)return null;
-        var links=new ArrayList<RouteLink>();
-        boolean path=p.kind()==UndergroundRoute.Kind.PATH;
-        boolean road=p.kind()==UndergroundRoute.Kind.ROAD;
-        boolean rail=p.kind()==UndergroundRoute.Kind.RAIL;
-        // Context only: never enqueue extra structures or fetch missing tiles here.
-        var candidates=nearby;
-        if(rail && index!=null && UndergroundRoute.mappedBand(s.rawTags)>0
-                && s.maxLat-s.minLat<.04 && s.maxLon-s.minLon<.08){
-            var expanded=new ArrayList<>(nearby);
-            var seen=new java.util.HashSet<Long>();
-            for(var local:nearby)if(local.type==OsmStructureIndex.StructureType.PLATFORM)seen.add(local.osmId);
-            for(var candidate:index.getStructuresForChunk(s.minLat-.0003,s.maxLat+.0003,
-                    s.minLon-.001,s.maxLon+.001,config)){
-                if(candidate.type==OsmStructureIndex.StructureType.PLATFORM && isBuriedRoute(candidate)
-                        && UndergroundLinks.sameLine(s.rawTags,candidate.rawTags) && seen.add(candidate.osmId))
-                    expanded.add(candidate);
-            }
-            candidates=expanded;
-        }
-        if(path || road || rail)for(var other:candidates){
-            if(other==s || other.maxLat<s.minLat-.003 || other.minLat>s.maxLat+.003
-                    || other.maxLon<s.minLon-.006 || other.minLon>s.maxLon+.006)continue;
-            if(rail && other.type==OsmStructureIndex.StructureType.PLATFORM && isBuriedRoute(other)
-                    && UndergroundLinks.sameLine(s.rawTags,other.rawTags)){
-                var q=batch.profiles.computeIfAbsent(other,k->contextRoute(k,nearby));
-                if(q!=null && q.band()==UndergroundRoute.mappedBand(s.rawTags)
-                        && UndergroundLinks.adjacent(p.lat(),p.lon(),p.ground(),q.lat(),q.lon(),q.ground()))
-                    links.add(new RouteLink(other,q,0,0,0,null));
-            } else if(path && other.type==OsmStructureIndex.StructureType.BUILDING
-                    && other.underground && "train_station".equals(other.subType)
-                    && UndergroundRoute.mappedBand(s.rawTags)>0 && !s.isArea){
-                var poly=footprint(other);
-                // Only an endpoint inside the station qualifies, not a through crossing.
-                var first=s.nodes[0];var last=s.nodes[s.nodes.length-1];
-                if(poly.contains(first.lon,first.lat)!=poly.contains(last.lon,last.lat)
-                        && buriedPlan(other,nearby)!=null)
-                    links.add(new RouteLink(other,null,0,0,0,poly));
-            } else if(!rail && isBuriedRoute(other) && !other.isArea && !s.isArea
-                    && (road ? other.type==OsmStructureIndex.StructureType.ROAD :
-                        other.type==OsmStructureIndex.StructureType.FOOTWAY || other.type==OsmStructureIndex.StructureType.CYCLEWAY)){
-                var q=batch.profiles.computeIfAbsent(other,k->contextRoute(k,nearby));
-                if(q==null)continue;
-                for(var n:s.nodes)if(n.nodeId>0)for(var m:other.nodes)if(m.nodeId==n.nodeId){
-                    double band=landingBand(s,p,n.nodeId);
-                    if(band>0 && band==landingBand(other,q,n.nodeId))
-                        links.add(new RouteLink(other,q,n.nodeId,n.lat,n.lon,null));
-                    break;
-                }
-            }
-        }
-        if(rail && Boolean.getBoolean("terra.traceUnderground"))
-            LOGGER.info("[UndergroundRail] way={} local={} expanded={} platforms={}",s.osmId,nearby.size(),candidates.size(),links.stream().map(l->l.feature().osmId).toList());
-        links.sort(Comparator.comparingLong(l->l.feature().osmId));
-        // Re-evaluate water availability per placement batch rather than freezing a
-        // dry result in the long-lived elevation cache before the river tile arrives.
-        var grade=roadGrade(s,p,batch);
-        var flight=railSafeFlight(s,p,nearby,batch);
-        var clearance=path && links.isEmpty() && flight==null?crossing(s,p,nearby,batch):null;
-        var work=new RouteWork(p,links,grade,flight,clearance);batch.work.put(s,work);return work;
-    }
-    private record LampSite(OsmStructureIndex.OsmStructure owner,BlockState ceiling,
-                            int height,boolean fixture){}
-    private static void lampSite(RouteBatch batch,OsmStructureIndex.OsmStructure s,
-            int x,int roof,int z,int height,BlockState ceiling,boolean fixture){
-        batch.sites.put(new BlockPos(x,roof,z),new LampSite(s,ceiling,height,fixture));
-    }
-    // Finalize only surviving interior ceilings. Flood along connected ceiling cells;
-    // never query or load adjacent chunks in the world generation thread.
-    void finishUndergroundLighting(ChunkAccess chunk,RouteBatch batch){
-        var sites=batch.sites;
-        if(sites.isEmpty())return;
-        sites.entrySet().removeIf(e->!chunk.getBlockState(e.getKey()).equals(e.getValue().ceiling())
-                || !chunk.getBlockState(e.getKey().below()).isAir());
-        var distances=new java.util.HashMap<BlockPos,Integer>();
-        var queue=new java.util.ArrayDeque<BlockPos>();
-        var previous=activeStructure.get();
-        try{
-            for(var e:sites.entrySet())if(e.getValue().fixture()){
-                activeStructure.set(e.getValue().owner());
-                setOwned(chunk,e.getKey(),Blocks.SEA_LANTERN.defaultBlockState(),false);
-                distances.put(e.getKey(),0);queue.add(e.getKey());
-            }
-            spreadLights(sites,distances,queue);
-            for(var e:sites.entrySet()){
-                var roof=e.getKey();var site=e.getValue();
-                if(!UndergroundLighting.needsFill(distances.getOrDefault(roof,99),site.height()))continue;
-                var fill=roof.below();
-                if(!chunk.getBlockState(fill).is(Blocks.AIR) || chunk.getBlockEntity(fill)!=null)continue;
-                activeStructure.set(site.owner());
-                setOwned(chunk,fill,Blocks.LIGHT.defaultBlockState().setValue(
-                    net.minecraft.world.level.block.LightBlock.LEVEL,12),false);
-                distances.put(roof,2);queue.add(roof);spreadLights(sites,distances,queue);
-            }
-        }finally{activeStructure.set(previous);sites.clear();}
-    }
-    private static void spreadLights(java.util.Map<BlockPos,LampSite> sites,
-            java.util.Map<BlockPos,Integer> distances,java.util.ArrayDeque<BlockPos> queue){
-        while(!queue.isEmpty()){
-            var p=queue.remove();int next=distances.get(p)+1;
-            if(next>10)continue;
-            for(var q:new BlockPos[]{p.north(),p.south(),p.west(),p.east()}){
-                if(sites.containsKey(q) && next<distances.getOrDefault(q,99)){
-                    distances.put(q,next);queue.add(q);
-                }
-            }
-        }
-    }
-    private int linkedFloor(OsmStructureIndex.OsmStructure s,RouteWork work,UndergroundRoute.Hit hit,double lat,double lon){
-        var p=work.profile();
-        int reference=work.grade()==null?hit.ground():work.grade().reference(hit.along());
-        int original=UndergroundPlan.floor(reference,p.band()),floor=original;
-        double closest=Double.POSITIVE_INFINITY;
-        for(var link:work.links()){
-            if(link.node()!=0)continue;
-            var q=link.profile();
-            if(q!=null){
-                var platform=UndergroundRoute.nearest(q.lat(),q.lon(),q.ground(),lat,lon);
-                if(platform.distance()>=closest || platform.distance()>200)continue;
-                int target=UndergroundPlan.floor(platform.ground(),q.band());
-                floor=UndergroundLinks.transition(original,target,platform.distance(),10,16);
-                closest=platform.distance();
-            }else{
-                double distance=link.inside().contains(lon,lat)?0:edgeDistMeters(lat,lon,link.feature());
-                if(distance>=closest)continue;
-                var station=buriedPlans.get(link.feature());
-                if(station==null)continue;
-                int target=UndergroundPlan.floor(station.ground(),UndergroundRoute.mappedBand(s.rawTags));
-                floor=UndergroundLinks.transition(original,target,distance,0,3);
-                closest=distance;
-            }
-        }
-        return floor;
-    }
-    private UndergroundCrossing crossing(OsmStructureIndex.OsmStructure s,RouteProfile p,
-            List<OsmStructureIndex.OsmStructure> nearby,RouteBatch batch){
-        if(p.host()!=null || s.isArea || s.nodes.length!=2 || "steps".equals(s.subType)
-                || "yes".equals(s.rawTags.get("indoor")) || p.ground()[0]!=p.ground()[1])return null;
-        double length=UndergroundLinks.metres(p.lat()[0],p.lon()[0],p.lat()[1],p.lon()[1]);
-        if(!(length>=6 && length<=512))return null;
-        UndergroundCrossing plan=null;
-        int base=UndergroundPlan.floor(p.ground()[0],p.band());
-        for(var rail:nearby){
-            if(rail.type!=OsmStructureIndex.StructureType.RAILWAY || !isBuriedRoute(rail) || rail.isArea
-                    || rail.maxLat<s.minLat-.0004 || rail.minLat>s.maxLat+.0004
-                    || rail.maxLon<s.minLon-.004 || rail.minLon>s.maxLon+.004)continue;
-            for(var a:s.nodes)for(var b:rail.nodes)if(a.nodeId>0 && a.nodeId==b.nodeId)return null;
-            var rw=routeWork(rail,nearby,batch); // rail work never schedules path crossings
-            if(rw==null)continue;
-            var r=rw.profile();
-            if(plan==null)plan=new UndergroundCrossing(length);
-            for(int i=0;i<plan.size();i++){
-                double t=plan.fraction(i),lat=p.lat()[0]+t*(p.lat()[1]-p.lat()[0]),lon=p.lon()[0]+t*(p.lon()[1]-p.lon()[0]);
-                var h=UndergroundRoute.nearest(r.lat(),r.lon(),r.ground(),lat,lon);
-                if(h.distance()<=p.radius()+r.radius()+3)plan.reserve(i,base,linkedFloor(rail,rw,h,lat,lon));
-            }
-        }
-        if(plan!=null && !plan.finish()){
-            if(Boolean.getBoolean("terra.traceUnderground"))LOGGER.info("[UndergroundCrossing] unresolved path={}",s.osmId);
-            return null;
-        }
-        if(plan!=null && !plan.validate(p.lat()[0],p.lon()[0],p.lat()[1],p.lon()[1],p.radius()+1,base,
-                (lat,lon,floor)->clearOverpass(s,nearby,batch,lat,lon,floor,4))){
-            if(Boolean.getBoolean("terra.traceUnderground"))LOGGER.info("[UndergroundCrossing] blocked overpass path={}",s.osmId);
-            return null;
-        }
-        return plan;
-    }
-    private UndergroundSteps.Flight railSafeFlight(OsmStructureIndex.OsmStructure s,RouteProfile p,
-            List<OsmStructureIndex.OsmStructure> nearby,RouteBatch batch){
-        var original=stepFlight(s,p);
-        if(original==null || s.nodes.length!=2 || original.length()>128)return original;
-        int n=(int)Math.ceil(original.length()*2);
-        int[] minimum=new int[n+1];java.util.Arrays.fill(minimum,Integer.MIN_VALUE);
-        boolean conflict=false;
-        for(var rail:nearby){
-            if(rail.type!=OsmStructureIndex.StructureType.RAILWAY || !isBuriedRoute(rail) || rail.isArea
-                    || rail.maxLat<s.minLat-.0004 || rail.minLat>s.maxLat+.0004
-                    || rail.maxLon<s.minLon-.004 || rail.minLon>s.maxLon+.004)continue;
-            var work=routeWork(rail,nearby,batch);
-            if(work==null)continue;
-            var q=work.profile();
-            for(int i=0;i<=n;i++){
-                double t=(double)i/n,lat=p.lat()[0]+t*(p.lat()[1]-p.lat()[0]),lon=p.lon()[0]+t*(p.lon()[1]-p.lon()[0]);
-                var hit=UndergroundRoute.nearest(q.lat(),q.lon(),q.ground(),lat,lon);
-                if(hit.distance()>p.radius()+q.radius()+3)continue;
-                int y=linkedFloor(rail,work,hit,lat,lon),f=original.floor(t*original.length());
-                if(f+5<y)continue;
-                minimum[i]=Math.max(minimum[i],y+7);
-                if(f<minimum[i])conflict=true;
-            }
-        }
-        if(!conflict)return original;
-        double scale=111320*Math.cos(Math.toRadians(p.lat()[0]));
-        double east=(p.lon()[1]-p.lon()[0])*scale/original.length();
-        double north=(p.lat()[1]-p.lat()[0])*111320/original.length();
-        int w=(int)Math.ceil(p.radius()+1);
-        candidates: for(double shift=.5;shift<=original.length() && scale>1;shift+=.5){
-            var candidate=original.raised(shift);
-            if(candidate==null)break;
-            for(int i=0;i<=n;i++)if(candidate.floor(original.length()*i/n)<minimum[i])continue candidates;
-            for(int i=0;i<=n;i++){
-                double t=(double)i/n,along=t*original.length();
-                int floor=candidate.floor(along);
-                if(floor==original.floor(along) && minimum[i]==Integer.MIN_VALUE)continue;
-                for(int j=-w;j<=w;j++){
-                    double lateral=j*(p.radius()+1)/w;
-                    double lat=p.lat()[0]+t*(p.lat()[1]-p.lat()[0])+east*lateral/111320;
-                    double lon=p.lon()[0]+t*(p.lon()[1]-p.lon()[0])-north*lateral/scale;
-                    if(!clearOverpass(s,nearby,batch,lat,lon,floor,5))continue candidates;
-                }
-            }
-            return candidate;
-        }
-        if(Boolean.getBoolean("terra.traceUnderground"))LOGGER.info("[UndergroundSteps] unresolved rail crossing osm={}",s.osmId);
-        return original;
-    }
-    private boolean clearOverpass(OsmStructureIndex.OsmStructure s,List<OsmStructureIndex.OsmStructure> nearby,
-            RouteBatch batch,double lat,double lon,int floor,int own){
-        double elevation=tdf.getElevationInterpolated(lat,lon);
-        if(!Double.isFinite(elevation))return false;
-        int ground=TerraDensityFunctions.elevMetersToSurfaceY(elevation,true);
-        if(floor+own>=ground)return false;
-        double dx=15/(111320*Math.max(.001,Math.cos(Math.toRadians(lat))));
-        for(var other:nearby){
-            if(other==s || lat<other.minLat-.00015 || lat>other.maxLat+.00015
-                    || lon<other.minLon-dx || lon>other.maxLon+dx)continue;
-            if(other.type==OsmStructureIndex.StructureType.BUILDING || other.type==OsmStructureIndex.StructureType.BUILDING_PART){
-                if(!config.buildings || (!other.underground && !hasBasement(other)) || !other.containsPoint(lat,lon))continue;
-                var room=buriedPlan(other,nearby);
-                if(room==null)return false;
-                for(double band:room.bands())if(!UndergroundCrossing.separate(floor,own,
-                        UndergroundPlan.floor(room.ground(),band),FLOOR_HEIGHT))return false;
-                continue;
-            }
-            if(!isBuriedRoute(other))continue;
-            var q=batch.profiles.computeIfAbsent(other,k->contextRoute(k,nearby));
-            if(q==null)return false;
-            var hit=UndergroundRoute.nearest(q.lat(),q.lon(),q.ground(),lat,lon);
-            if(other.isArea?!other.containsPoint(lat,lon):hit.distance()>q.radius()+1.5)continue;
-            // Two moving paths cannot validate each other recursively. Defer ambiguous spans.
-            if(q.kind()==UndergroundRoute.Kind.PATH){
-                var flight=stepFlight(other,q);
-                if(flight==null || !UndergroundCrossing.separate(floor,own,flight.floor(hit.along()),5))return false;
-                continue;
-            }
-            var work=routeWork(other,nearby,batch);
-            if(work==null)return false;
-            int y=linkedFloor(other,work,hit,lat,lon);
-            if(q.kind()==UndergroundRoute.Kind.ROAD && !other.isArea)
-                y=UndergroundGrade.cover(y,ground,q.kind().height,q.band());
-            if(!UndergroundCrossing.separate(floor,own,y,q.kind().height))return false;
-        }
-        return true;
-    }
-    private static OsmStructureIndex.TunnelShape routeTunnelShape(
-            OsmStructureIndex.OsmStructure s,UndergroundRoute.Kind kind){
-        if(s.tunnelShape!=null && s.tunnelShape!=OsmStructureIndex.TunnelShape.NONE)
-            return s.tunnelShape;
-        return switch(kind){
-            case PATH,PLATFORM -> OsmStructureIndex.TunnelShape.PEDESTRIAN_SUBWAY;
-            case RAIL -> OsmStructureIndex.TunnelShape.RAIL_HORSESHOE;
-            case WATER -> OsmStructureIndex.TunnelShape.CANAL_TUNNEL;
-            case ROAD -> OsmStructureIndex.TunnelShape.BOX_UNDERPASS;
-        };
-    }
-    private static BlockState routeLiner(OsmStructureIndex.TunnelShape shape,int axial){
-        return switch(shape){
-            case PEDESTRIAN_SUBWAY,SUBWAY_STAIRS -> SMOOTH_QUARTZ;
-            case SUBWAY_TUBE -> Math.floorMod(axial,4)==0?STONE_BRICK:POLISHED_ANDESITE;
-            case RAIL_HORSESHOE -> Math.floorMod(axial,6)==0?BRICK:STONE_BRICK;
-            case CANAL_TUNNEL -> Math.floorMod(axial,6)==0?BRICK:STONE_BRICK;
-            case UNDERWATER_TUBE -> Blocks.DEEPSLATE_BRICKS.defaultBlockState();
-            case BOX_UNDERPASS -> Math.floorMod(axial,6)==0?POLISHED_ANDESITE:GRAY_CONCRETE;
-            case ARCHED_ROAD -> Math.floorMod(axial,8)==0?POLISHED_ANDESITE:STONE_BRICK;
-            case AVALANCHE_GALLERY -> SMOOTH_STONE;
-            case BUILDING_PASSAGE -> SMOOTH_QUARTZ;
-            default -> STONE_BRICK;
-        };
-    }
-    private static BlockState routeCrown(OsmStructureIndex.TunnelShape shape,int axial){
-        return switch(shape){
-            case PEDESTRIAN_SUBWAY,SUBWAY_STAIRS -> WHITE_CONCRETE;
-            case SUBWAY_TUBE -> Math.floorMod(axial,4)==0?STONE_BRICK:SMOOTH_STONE;
-            case RAIL_HORSESHOE -> Math.floorMod(axial,6)==0?BRICK:STONE_BRICK;
-            case CANAL_TUNNEL -> Math.floorMod(axial,6)==0?BRICK:STONE_BRICK;
-            case UNDERWATER_TUBE -> Blocks.DEEPSLATE_BRICKS.defaultBlockState();
-            case BOX_UNDERPASS -> GRAY_CONCRETE;
-            case ARCHED_ROAD -> Math.floorMod(axial,8)==0?POLISHED_ANDESITE:SMOOTH_STONE;
-            case AVALANCHE_GALLERY -> SMOOTH_STONE;
-            case BUILDING_PASSAGE -> SMOOTH_QUARTZ;
-            default -> STONE_BRICK;
-        };
-    }
-    private static BlockState routeFloor(OsmStructureIndex.OsmStructure s,
-            UndergroundRoute.Kind kind,double along){
-        return switch(kind){
-            case ROAD -> roadSurf(s.subType,s.surface);
-            case PATH -> s.rawTags!=null && "cycleway".equals(s.rawTags.get("highway"))?RED_CONCRETE
-                    :(Math.floorMod((int)Math.round(along),2)==0?POLISHED_DIORITE:STONE_BRICK);
-            case RAIL -> ROAD_GRAVEL;
-            case PLATFORM -> STONE_BRICK;
-            case WATER -> STONE_BRICK;
-        };
-    }
-    private TunnelGeometry.ColumnWriter tunnelWriter(ChunkAccess chunk,BlockPos.MutableBlockPos pos,
-            RouteBatch batch,int x,int z){
-        return new TunnelGeometry.ColumnWriter(){
-            private BlockPos key(int y){return new BlockPos(x,y,z);}
-            @Override public void set(int y,BlockState state){
-                if(y<minY()||y>=maxY())return;
-                pos.set(x,y,z);setOwned(chunk,pos,state,false);
-            }
-            @Override public BlockState get(int y){
-                if(y<minY()||y>=maxY())return AIR;
-                pos.set(x,y,z);return chunk.getBlockState(pos);
-            }
-            @Override public int minY(){return chunk.getMinBuildHeight();}
-            @Override public int maxY(){return chunk.getMaxBuildHeight();}
-            @Override public void markOpenBore(int y){batch.carvedBores.add(key(y));}
-            @Override public boolean isCarvedBore(int y){return batch.carvedBores.contains(key(y));}
-        };
-    }
-    private static double signedRouteDistance(RouteProfile p,UndergroundRoute.Hit hit,double lat,double lon){
-        int i=hit.segment();
-        double scale=111320*Math.cos(Math.toRadians(lat));
-        double dx=(p.lon()[i]-p.lon()[i-1])*scale;
-        double dz=(p.lat()[i]-p.lat()[i-1])*111320;
-        double px=(lon-p.lon()[i-1])*scale;
-        double pz=(lat-p.lat()[i-1])*111320;
-        double len=Math.hypot(dx,dz);
-        return len>0?(dx*pz-dz*px)/len:0;
-    }
-    private void routeColumn(ChunkAccess chunk,BlockPos.MutableBlockPos pos,
-            OsmStructureIndex.OsmStructure s,RouteWork work,RouteBatch batch,int x,int z,int surface,double lat,double lon){
-        if(work==null)return;
-        var p=work.profile();
-        var hit=UndergroundRoute.nearest(p.lat(),p.lon(),p.ground(),lat,lon);
-        boolean area=s.isArea && s.nodes.length>=3;
-        var flight=work.flight();
-        boolean stepWay="steps".equals(s.subType)
-                ||(s.rawTags!=null && "steps".equals(s.rawTags.get("highway")));
-        var tunnelShape=routeTunnelShape(s,p.kind());
-        pos.set(x,Math.min(chunk.getMaxBuildHeight()-1,surface+1),z);
-        boolean waterAbove=isWaterBlock(chunk.getBlockState(pos));
-        if(waterAbove && tunnelShape!=OsmStructureIndex.TunnelShape.CANAL_TUNNEL)
-            tunnelShape=OsmStructureIndex.TunnelShape.UNDERWATER_TUBE;
-        boolean detailed=!area && flight==null && !stepWay;
-        double outerRadius=p.radius()+(detailed?TunnelGeometry.wallCollarWidthFor(tunnelShape)+0.15:1.0);
-        if(area?!s.containsPoint(lat,lon):hit.distance()>outerRadius)return;
-        boolean wall=area?edgeDistMeters(lat,lon,s)<UndergroundClearance.AREA_WALL_METRES:hit.distance()>p.radius();
-        int floor=linkedFloor(s,work,hit,lat,lon);
-        if(work.crossing()!=null){
-            int raised=floor+work.crossing().offset(hit.along());
-            if(raised+p.kind().height<Math.min(surface,chunk.getMaxBuildHeight()))floor=raised;
-        }
-        // The saved bed can be deeper than the profile. Lower the bore instead
-        // of silently dropping underwater columns when a cache sample is absent.
-        if(p.kind()==UndergroundRoute.Kind.ROAD && !area)
-            floor=UndergroundGrade.cover(floor,surface,p.kind().height,p.band());
-        int height=flight==null?(detailed?TunnelGeometry.boreHeightFor(tunnelShape):p.kind().height):5;
-        if(flight!=null)floor=flight.floor(hit.along());
-        int roof=floor+height-(detailed?0:UndergroundClearance.archRoofDrop(
-                hit.distance(),p.radius(),height,usesArchedTunnel(s)&&!area));
-        boolean stepFlight=flight!=null&&isStepsWay(s);
-        if(stepFlight)roof=Math.max(roof,floor+4); // two clear blocks above the stair tread
-        boolean portalOpen=UndergroundClearance.opensSurfacePortal(
-                flight!=null&&flight.hasSurfaceEndpoint(),roof,surface);
-        int axial=(int)Math.round(hit.along());
-        BlockState liner=routeLiner(tunnelShape,axial);
-        BlockState crown=routeCrown(tunnelShape,axial);
-        if(wall)for(var link:work.links()){
-            if(link.node()==0)continue;
-            var q=link.profile();
-            double d=UndergroundLinks.metres(lat,lon,link.lat(),link.lon());
-            double reach=p.radius()+q.radius()+2;
-            if(d>reach)continue;
-            var peer=UndergroundRoute.nearest(q.lat(),q.lon(),q.ground(),lat,lon);
-            int peerFloor=UndergroundPlan.floor(peer.ground(),q.band());
-            if(q.kind()==UndergroundRoute.Kind.ROAD && !link.feature().isArea){
-                var grade=roadGrade(link.feature(),q,batch);
-                if(grade!=null)peerFloor=UndergroundPlan.floor(grade.reference(peer.along()),q.band());
-                peerFloor=UndergroundGrade.cover(peerFloor,surface,q.kind().height,q.band());
-            }
-            var peerFlight=stepFlight(link.feature(),q); // both landings remain fixed
-            if(peerFlight!=null)peerFloor=peerFlight.floor(peer.along());
-            if(UndergroundLinks.opens(link.node(),d,reach,floor,peerFloor,peer.distance(),q.radius())
-                    && peerFloor+(peerFlight==null?q.kind().height:5)<surface)return;
-        }
-        if(floor<=chunk.getMinBuildHeight() || (!portalOpen && roof>=surface)
-                || roof>=chunk.getMaxBuildHeight()
-                || !(stepFlight?UndergroundClearance.hasWalkableHeadroom(floor+1,roof)
-                    :UndergroundClearance.hasWalkableHeadroom(floor,roof)))return;
-        // An associated route sharing a room gets floor detail, never an inner tunnel.
-        // Both placement passes process the shell after routes. Preserve the room's walls.
-        var host=p.host();
-        if(flight==null && config.buildings && host!=null && host.containsPoint(lat,lon)){
-            var room=buriedPlans.get(host);
-            if(room!=null && UndergroundRoute.sharedInterior(p.kind(),p.band(),room.bands(),floor,room.ground())){
-                if(!wall){
-                    boolean track=p.kind()==UndergroundRoute.Kind.RAIL && hit.distance()<=0.65;
-                    BlockState rail=track?RAIL.setValue(net.minecraft.world.level.block.RailBlock.SHAPE,
-                        hit.eastWest()?net.minecraft.world.level.block.state.properties.RailShape.EAST_WEST:
-                        net.minecraft.world.level.block.state.properties.RailShape.NORTH_SOUTH):null;
-                    BlockState deck=switch(p.kind()){
-                        case RAIL -> ROAD_GRAVEL;
-                        case PLATFORM -> STONE_BRICK;
-                        default -> roadSurf(s.subType,s.surface);
-                    };
-                    int priority=track?4:p.kind()==UndergroundRoute.Kind.PLATFORM?3:
-                            p.kind()==UndergroundRoute.Kind.RAIL?2:1;
-                    batch.indoor.merge(new UndergroundRooms.Detail(room.family(),p.band(),x,floor,z),new IndoorFloor(s,deck,rail,priority),
-                        (a,b)->a.rank()>b.rank() || (a.rank()==b.rank() && a.owner().osmId<b.owner().osmId)?a:b);
-                }
-                return;
-            }
-        }
-        if(detailed){
-            BlockState detailedFloor=routeFloor(s,p.kind(),hit.along());
-            boolean markings=p.kind()==UndergroundRoute.Kind.ROAD && config.buildingDetail>=2
-                    && isMain(s.subType) && markingsExistNow();
-            TunnelGeometry.placeBuriedOrPortalColumn(tunnelWriter(chunk,pos,batch,x,z),
-                tunnelShape,p.kind()==UndergroundRoute.Kind.RAIL,
-                s.type==OsmStructureIndex.StructureType.CYCLEWAY,
-                hit.distance(),signedRouteDistance(p,hit,lat,lon),p.radius(),axial,
-                surface,roof,waterAbove,false,detailedFloor,markings);
-            if(p.kind()==UndergroundRoute.Kind.RAIL && hit.distance()<=0.8){
-                pos.set(x,floor+2,z);
-                if(chunk.getBlockState(pos).is(Blocks.RAIL))
-                    setOwned(chunk,pos,RAIL.setValue(net.minecraft.world.level.block.RailBlock.SHAPE,
-                        hit.eastWest()?net.minecraft.world.level.block.state.properties.RailShape.EAST_WEST:
-                        net.minecraft.world.level.block.state.properties.RailShape.NORTH_SOUTH),false);
-            }
-            return;
-        }
-        if(!wall && !portalOpen)lampSite(batch,s,x,roof,z,height,crown,
-            area?UndergroundLighting.room(x,z,true):UndergroundLighting.fixture(p.kind(),
-                "steps".equals(s.subType),hit.along(),hit.distance(),p.radius()));
-        BlockState base=routeFloor(s,p.kind(),hit.along());
-        BlockState tread=null;
-        if(flight!=null && !wall){
-            int i=hit.segment();
-            Direction facing=worldDirectionFromGeo(p.lat()[i-1],p.lon()[i-1],p.lat()[i],p.lon()[i]);
-            if(!flight.up())facing=facing.getOpposite();
-            // Use the projected neighbouring cell rather than treating north as -latitude.
-            double[] next=tdf.toGeo(x+facing.getStepX(),z+facing.getStepZ());
-            if(next!=null && Double.isFinite(next[0]) && Double.isFinite(next[1])){
-                var forward=UndergroundRoute.nearest(p.lat(),p.lon(),p.ground(),next[1],next[0]);
-                if(flight.floor(forward.along())==floor+1)
-                    tread=stepStairState(s.escalator?POLISHED_ANDESITE:STONE_BRICK,facing);
-            }
-        }else if(stepWay && !wall && UndergroundSteps.needsStaticTreads(
-                s.rawTags,flight!=null || work.profile().landings()!=null)){
-            // A single-level underground highway=steps way is still a stairway even
-            // though its tags do not define an endpoint height difference. Render stair
-            // treads at the mapped floor; incline controls which direction faces uphill.
-            int i=hit.segment();
-            Direction facing=worldDirectionFromGeo(p.lat()[i-1],p.lon()[i-1],p.lat()[i],p.lon()[i]);
-            if(!UndergroundSteps.uphillFollowsWay(s.rawTags))facing=facing.getOpposite();
-            tread=stepStairState(s.escalator?POLISHED_ANDESITE:STONE_BRICK,facing);
-        }
-        for(int y=floor;y<=roof;y++){
-            BlockState state=AIR;
-            if(y==roof && !portalOpen)state=crown;
-            else if(wall && (!portalOpen || y<surface))state=liner;
-            else if(y==floor && tread!=null && flight==null)state=tread;
-            else if(y==floor)state=base;
-            else if(y==floor+1 && tread!=null)state=tread;
-            else if(p.kind()==UndergroundRoute.Kind.WATER && y<=floor+2)state=WATER_BLOCK;
-            else if(p.kind()==UndergroundRoute.Kind.RAIL && y==floor+1 && hit.distance()<=0.65)
-                state=RAIL.setValue(net.minecraft.world.level.block.RailBlock.SHAPE,hit.eastWest()
-                    ?net.minecraft.world.level.block.state.properties.RailShape.EAST_WEST
-                    :net.minecraft.world.level.block.state.properties.RailShape.NORTH_SOUTH);
-            pos.set(x,y,z);
-            setOwned(chunk,pos,state,false);
-        }
-    }
-
-    void repairBuriedRoutesInChunk(ChunkAccess chunk,BlockPos.MutableBlockPos pos,
-            int cx,int cz,int[][] surfaceYs,double[][] geoLat,double[][] geoLon,boolean[][] valid,
-            List<OsmStructureIndex.OsmStructure> structures,RouteBatch batch){
-        if(structures==null || batch==null)return;
-        var routes=new ArrayList<OsmStructureIndex.OsmStructure>();
-        for(var s:structures)if(isBuriedRoute(s) && batch.work.containsKey(s))routes.add(s);
-        routes.sort(Comparator.comparingLong(s->s.osmId));
-        for(var s:routes){
-            activeStructure.set(s);
-            var work=batch.work.get(s);
-            for(int x=0;x<16;x++)for(int z=0;z<16;z++)if(valid[x][z])
-                repairBuriedRouteCore(chunk,pos,s,work,batch,cx+x,cz+z,surfaceYs[x][z],geoLat[x][z],geoLon[x][z]);
-        }
-    }
-
-    private void repairBuriedRouteCore(ChunkAccess chunk,BlockPos.MutableBlockPos pos,
-            OsmStructureIndex.OsmStructure s,RouteWork work,RouteBatch batch,
-            int x,int z,int surface,double lat,double lon){
-        if(work==null)return;
-        var p=work.profile();
-        var hit=UndergroundRoute.nearest(p.lat(),p.lon(),p.ground(),lat,lon);
-        boolean area=s.isArea && s.nodes.length>=3;
-        var flight=work.flight();
-        boolean stepWay="steps".equals(s.subType)
-                ||(s.rawTags!=null && "steps".equals(s.rawTags.get("highway")));
-        var tunnelShape=routeTunnelShape(s,p.kind());
-        pos.set(x,Math.min(chunk.getMaxBuildHeight()-1,surface+1),z);
-        boolean waterAbove=isWaterBlock(chunk.getBlockState(pos));
-        if(waterAbove && tunnelShape!=OsmStructureIndex.TunnelShape.CANAL_TUNNEL)
-            tunnelShape=OsmStructureIndex.TunnelShape.UNDERWATER_TUBE;
-        boolean detailed=!area && flight==null && !stepWay;
-        if(area){
-            if(!UndergroundClearance.insideAreaCore(s.containsPoint(lat,lon),edgeDistMeters(lat,lon,s)))return;
-        }else if(!UndergroundClearance.insideCore(hit.distance(),p.radius()))return;
-        int floor=linkedFloor(s,work,hit,lat,lon);
-        if(work.crossing()!=null){
-            int raised=floor+work.crossing().offset(hit.along());
-            if(raised+p.kind().height<Math.min(surface,chunk.getMaxBuildHeight()))floor=raised;
-        }
-        if(p.kind()==UndergroundRoute.Kind.ROAD && !area)
-            floor=UndergroundGrade.cover(floor,surface,p.kind().height,p.band());
-        int height=flight==null?(detailed?TunnelGeometry.boreHeightFor(tunnelShape):p.kind().height):5;
-        if(flight!=null)floor=flight.floor(hit.along());
-        int roof=floor+height-(detailed?0:UndergroundClearance.archRoofDrop(
-                hit.distance(),p.radius(),height,usesArchedTunnel(s)&&!area));
-        boolean stepFlight=flight!=null&&isStepsWay(s);
-        if(stepFlight)roof=Math.max(roof,floor+4); // keep two clear blocks above the stair tread
-        boolean portalOpen=UndergroundClearance.opensSurfacePortal(
-                flight!=null&&flight.hasSurfaceEndpoint(),roof,surface);
-        if(floor<=chunk.getMinBuildHeight() || (!portalOpen && roof>=surface)
-                || roof>=chunk.getMaxBuildHeight()
-                || !(stepFlight?UndergroundClearance.hasWalkableHeadroom(floor+1,roof)
-                    :UndergroundClearance.hasWalkableHeadroom(floor,roof)))return;
-        if(detailed){
-            TunnelGeometry.placeBuriedOrPortalColumn(tunnelWriter(chunk,pos,batch,x,z),
-                tunnelShape,p.kind()==UndergroundRoute.Kind.RAIL,
-                s.type==OsmStructureIndex.StructureType.CYCLEWAY,
-                hit.distance(),signedRouteDistance(p,hit,lat,lon),p.radius(),
-                (int)Math.round(hit.along()),surface,roof,waterAbove,false,
-                routeFloor(s,p.kind(),hit.along()),false);
-            if(p.kind()==UndergroundRoute.Kind.RAIL && hit.distance()<=0.8){
-                pos.set(x,floor+2,z);
-                if(chunk.getBlockState(pos).is(Blocks.RAIL))
-                    setOwned(chunk,pos,RAIL.setValue(net.minecraft.world.level.block.RailBlock.SHAPE,
-                        hit.eastWest()?net.minecraft.world.level.block.state.properties.RailShape.EAST_WEST:
-                        net.minecraft.world.level.block.state.properties.RailShape.NORTH_SOUTH),false);
-            }
-            return;
-        }
-        int clearTop=portalOpen?roof:UndergroundClearance.lastInteriorY(roof);
-        for(int y=UndergroundClearance.firstInteriorY(floor);y<=clearTop;y++){
-            pos.set(x,y,z);
-            if(!chunk.getBlockState(pos).isAir())setOwned(chunk,pos,AIR,false);
-        }
-        BlockState base=routeFloor(s,p.kind(),hit.along());
-        pos.set(x,floor,z);
-        setOwned(chunk,pos,base,false);
-        if(p.kind()==UndergroundRoute.Kind.WATER){
-            for(int y=floor+1;y<=Math.min(floor+2,roof-1);y++){
-                pos.set(x,y,z);
-                setOwned(chunk,pos,WATER_BLOCK,false);
-            }
-        }else if(p.kind()==UndergroundRoute.Kind.RAIL && hit.distance()<=0.65){
-            pos.set(x,floor+1,z);
-            setOwned(chunk,pos,RAIL.setValue(net.minecraft.world.level.block.RailBlock.SHAPE,hit.eastWest()
-                ?net.minecraft.world.level.block.state.properties.RailShape.EAST_WEST
-                :net.minecraft.world.level.block.state.properties.RailShape.NORTH_SOUTH),false);
-        }
-        // Reapply mapped stair treads after shells: a later room/foundation pass
-        // must not replace them with a solid floor or wall.
-        BlockState tread=null;
-        Direction facing=null;
-        if(flight!=null){
-            int i=hit.segment();
-            facing=worldDirectionFromGeo(p.lat()[i-1],p.lon()[i-1],p.lat()[i],p.lon()[i]);
-            if(!flight.up())facing=facing.getOpposite();
-            double[] next=tdf.toGeo(x+facing.getStepX(),z+facing.getStepZ());
-            if(next!=null && Double.isFinite(next[0]) && Double.isFinite(next[1])){
-                var forward=UndergroundRoute.nearest(p.lat(),p.lon(),p.ground(),next[1],next[0]);
-                if(flight.floor(forward.along())==floor+1)
-                    tread=stepStairState(s.escalator?POLISHED_ANDESITE:STONE_BRICK,facing);
-            }
-        }else if(stepWay && UndergroundSteps.needsStaticTreads(
-                s.rawTags,work.profile().landings()!=null)){
-            int i=hit.segment();
-            facing=worldDirectionFromGeo(p.lat()[i-1],p.lon()[i-1],p.lat()[i],p.lon()[i]);
-            if(!UndergroundSteps.uphillFollowsWay(s.rawTags))facing=facing.getOpposite();
-            tread=stepStairState(s.escalator?POLISHED_ANDESITE:STONE_BRICK,facing);
-        }
-        if(tread!=null){
-            pos.set(x,floor+(flight==null?0:1),z);
-            setOwned(chunk,pos,tread,false);
-        }
-    }
-
-    private void buriedBarrierColumn(ChunkAccess chunk,BlockPos.MutableBlockPos pos,
-            OsmStructureIndex.OsmStructure s,int ground,int x,int z,double lat,double lon){
-        if(!s.underground || s.indoorUpperLevel || s.nodes.length<2)return;
-        double distance=s.isArea && s.nodes.length>=3
-                ?edgeDistMeters(lat,lon,s):s.distanceToLine(lat,lon);
-        if(distance>0.8)return;
-        double band=UndergroundRoute.band(s.rawTags);
-        if(!(band>0))return;
-        int floor=UndergroundPlan.floor(ground,band);
-        BlockState block;int height;
-        switch(s.type){
-            case WALL->{
-                if("city_wall".equals(s.subType)){block=STONE_BRICK;height=4;}
-                else if("retaining_wall".equals(s.subType)||"cliff".equals(s.subType)){block=COBBLESTONE;height=3;}
-                else {block=STONE_WALL;height=2;}
-            }
-            case FENCE,BARRIER->{
-                if("guard_rail".equals(s.subType)||"handrail".equals(s.subType)){block=MAST_FRAME;height=1;}
-                else if("jersey_barrier".equals(s.subType)){block=STONE_WALL;height=1;}
-                else if("pipeline".equals(s.subType)){block=POLISHED_ANDESITE;height=1;}
-                else {block=OAK_FENCE;height=1;}
-            }
-            case HEDGE->{block=OAK_LEAVES;height=2;}
-            default->{return;}
-        }
-        if(floor<=chunk.getMinBuildHeight() || floor+height>=ground
-                || floor+height>=chunk.getMaxBuildHeight())return;
-        for(int dy=1;dy<=height;dy++){
-            pos.set(x,floor+dy,z);
-            setOwned(chunk,pos,block,false);
-        }
-    }
-
-    private record BuriedPlan(int ground, double[] bands, BuildingStyle style,long family) {}
-    private final java.util.Map<OsmStructureIndex.OsmStructure,BuriedPlan> buriedPlans =
-        java.util.Collections.synchronizedMap(new java.util.WeakHashMap<>());
-
-    private static java.awt.geom.Area outline(OsmStructureIndex.OsmNode[] ring) {
-        var path=new java.awt.geom.Path2D.Double();
-        if(ring.length<3)return new java.awt.geom.Area();
-        path.moveTo(ring[0].lon,ring[0].lat);
-        for(int i=1;i<ring.length;i++)path.lineTo(ring[i].lon,ring[i].lat);
-        path.closePath();
-        return new java.awt.geom.Area(path);
-    }
-    private static java.awt.geom.Area footprint(OsmStructureIndex.OsmStructure s) {
-        var result=outline(s.nodes);
-        for(var hole:s.innerRings)result.subtract(outline(hole));
-        return result;
-    }
-    private static boolean hasBasement(OsmStructureIndex.OsmStructure s){
-        return !s.underground && (s.type==OsmStructureIndex.StructureType.BUILDING
-                || s.type==OsmStructureIndex.StructureType.BUILDING_PART)
-                && s.rawTags!=null && UndergroundPlan.basementBands(s.rawTags).length>0;
-    }
-    private BuriedPlan buriedPlan(OsmStructureIndex.OsmStructure s,
-            List<OsmStructureIndex.OsmStructure> nearby) {
-        var cached=buriedPlans.get(s);
-        if(cached!=null)return cached;
-        if(tdf==null || !s.isArea || s.nodes.length<3)return null;
-        boolean associated=false;
-        var child=footprint(s);
-        if(child.isEmpty())return null;
-        for(var p:nearby){
-            if(s.type==OsmStructureIndex.StructureType.BUILDING_PART && p.type==OsmStructureIndex.StructureType.BUILDING
-                    && p.isArea && p.underground && p.maxLat>=s.minLat && p.minLat<=s.maxLat
-                    && p.maxLon>=s.minLon && p.minLon<=s.maxLon){
-                boolean parent=s.parentOsmId!=0 && s.parentOsmId==p.osmId;
-                boolean same=s.subType!=null && !"yes".equals(s.subType) && s.subType.equals(p.subType);
-                if((parent || same) && UndergroundPlan.coverage(child,footprint(p))>=.95){associated=true;break;}
-            }
-            if(p==s || p.underground || !p.isArea || p.minLat>s.minLat || p.maxLat<s.maxLat
-                    || p.minLon>s.minLon || p.maxLon<s.maxLon)continue;
-            if(p.type!=OsmStructureIndex.StructureType.BUILDING
-                    && p.type!=OsmStructureIndex.StructureType.BUILDING_PART
-                    && p.type!=OsmStructureIndex.StructureType.SURFACE_CONTEXT)continue;
-            if(UndergroundPlan.inside(child,footprint(p))){associated=true;break;}
-        }
-        double[] bands=s.underground ? UndergroundPlan.bands(s.rawTags,associated)
-                : UndergroundPlan.basementBands(s.rawTags);
-        var anchor=s;
-        if(s.type==OsmStructureIndex.StructureType.BUILDING_PART){
-            double best=0;
-            for(var parent:nearby){
-                if((!parent.underground && !hasBasement(parent)) || !parent.isArea
-                        || parent.type!=OsmStructureIndex.StructureType.BUILDING
-                        || parent.minLat>s.maxLat || parent.maxLat<s.minLat
-                        || parent.minLon>s.maxLon || parent.maxLon<s.minLon)continue;
-                boolean same=s.subType!=null && !"yes".equals(s.subType)
-                        && s.subType.equals(parent.subType);
-                var outline=footprint(parent);
-                double score=UndergroundPlan.coverage(child,outline);
-                if(score<0.95 || (!same && !UndergroundPlan.inside(child,outline)))continue;
-                var parentPlan=buriedPlan(parent,nearby);
-                if(parentPlan==null || !UndergroundPlan.sharesFloor(parentPlan.bands(),bands))continue;
-                if(score>best || (score==best && parent.osmId<anchor.osmId)){
-                    anchor=parent; best=score;
-                }
-            }
-        }
-        int ground=Integer.MAX_VALUE;
-        if(anchor!=s)ground=buriedPlan(anchor,nearby).ground();
-        else for(var n:s.nodes){
-            double elevation=tdf.getElevationInterpolated(n.lat,n.lon);
-            if(!Double.isFinite(elevation))return null;
-            ground=Math.min(ground,TerraDensityFunctions.elevMetersToSurfaceY(elevation,true));
-        }
-        int hash=hashOsmId(s.osmId);
-        var style=applyTagMappingOverrides(s.colour!=null&&!s.colour.isEmpty()
-                ?colourStyle(s,hash):determineBuildingStyle(s,hash),s);
-        var plan=new BuriedPlan(ground,bands,style,anchor.osmId);
-        synchronized(buriedPlans){return buriedPlans.computeIfAbsent(s,k->plan);}
-    }
-    private static void addRoomClaims(List<UndergroundRooms.Claim> claims,BuriedPlan plan,
-            boolean explicit,ChunkAccess chunk,int surface){
-        for(double band:plan.bands()){
-            int floor=UndergroundPlan.floor(plan.ground(),band);
-            if(floor>chunk.getMinBuildHeight() && floor+FLOOR_HEIGHT<Math.min(surface,chunk.getMaxBuildHeight()))
-                claims.add(new UndergroundRooms.Claim(plan.family(),band,floor,explicit));
-        }
-    }
-    private void buriedColumn(ChunkAccess chunk,BlockPos.MutableBlockPos pos,
-            OsmStructureIndex.OsmStructure s,BuriedPlan plan,List<OsmStructureIndex.OsmStructure> nearby,RouteBatch batch,int x,int z,int surface,
-            double lat,double lon){
-        if(plan==null || !s.containsPoint(lat,lon))return;
-        boolean wall=edgeDistMeters(lat,lon,s)<WALL_THICKNESS_M;
-        var style=plan.style();
-        var claims=new ArrayList<UndergroundRooms.Claim>();
-        for(var other:nearby){
-            if(other==s || (other.type!=OsmStructureIndex.StructureType.BUILDING
-                    && other.type!=OsmStructureIndex.StructureType.BUILDING_PART)
-                    || lat<other.minLat || lat>other.maxLat || lon<other.minLon || lon>other.maxLon
-                    || (!other.underground && !hasBasement(other)) || !other.containsPoint(lat,lon))continue;
-            var peer=buriedPlan(other,nearby);
-            if(peer!=null)addRoomClaims(claims,peer,other.underground,chunk,surface);
-        }
-        addRoomClaims(claims,plan,s.underground,chunk,surface);
-        var selected=UndergroundRooms.select(claims,FLOOR_HEIGHT);
-        for(double band:plan.bands()){
-            int floor=UndergroundPlan.floor(plan.ground(),band), roof=floor+FLOOR_HEIGHT;
-            if(!selected.contains(new UndergroundRooms.Claim(plan.family(),band,floor,s.underground)))continue;
-            if(!wall)lampSite(batch,s,x,roof,z,FLOOR_HEIGHT,style.ceiling(),
-                    UndergroundLighting.room(x,z,"train_station".equals(s.subType)));
-            var detail=wall || batch.indoor.isEmpty()?null:batch.indoor.get(new UndergroundRooms.Detail(plan.family(),band,x,floor,z));
-            for(int y=floor;y<=roof;y++){
-                pos.set(x,y,z);
-                if(detail!=null && (y==floor || (y==floor+1 && detail.rail()!=null))){
-                    activeStructure.set(detail.owner());
-                    try {setOwned(chunk,pos,y==floor?detail.floor():detail.rail(),false);}
-                    finally {activeStructure.set(s);}
-                }else setOwned(chunk,pos,y==floor?style.floor():y==roof?style.ceiling():wall?style.wall():AIR,false);
-            }
-        }
-    }
-
-    private void placeBuilding(ChunkAccess chunk,
+    private boolean placeBuilding(ChunkAccess chunk,
             BlockPos.MutableBlockPos pos,
             int bx,int bz,int surfaceY,
             OsmStructureIndex.OsmStructure s,
             double lat,double lon,
             List<OsmStructureIndex.OsmStructure> roads,
             List<OsmStructureIndex.OsmStructure> bridges){
-        if(UndergroundPlan.explicitlyNoAboveGroundLevels(s.rawTags)
-                && !"roof".equalsIgnoreCase(s.subType))return;
-        if(!s.containsPoint(lat,lon))return;
+        if(OsmLayerRules.explicitlyNoAboveGroundLevels(s.rawTags)
+                && !"roof".equalsIgnoreCase(s.subType))return false;
+        if(!s.containsPoint(lat,lon))return false;
         int bh=hashOsmId(s.osmId);
         BuildingStyle style=applyTagMappingOverrides(
             (s.colour!=null&&!s.colour.isEmpty())
             ?colourStyle(s,bh)
             :determineBuildingStyle(s,bh), s);
-        int layerOffset=elevatedBuildingOffset(s,bridges);
+        if(s.underground)return false;
         int[] planY=getOrComputeBuildingPlanY(s,roads,bh,surfaceY);
         int flatGroundY=planY[0];
+        int layerOffset=elevatedBuildingOffset(s,bridges);
         int doorEdge=planY[1];
         int baseY=flatGroundY+layerOffset;
         int wallHeight=resolveWallHeight(s);
+        if(placeBridgeBody(chunk,pos,bx,bz,surfaceY,flatGroundY,wallHeight,s,lat,lon,style))
+            return false;
         int levels=Math.max(1,
             Math.min(estimateLevels(s),
                 wallHeight/FLOOR_HEIGHT));
@@ -2624,12 +1854,13 @@ public boolean generateStructuresFromList(
         if("roof".equalsIgnoreCase(s.subType)){
             placeCanopy(chunk,pos,bx,bz,flatGroundY,
                 s,lat,lon,style,maxY);
-            return;}
+            return true;}
 
         if(layerOffset>0){
             double edgeD=edgeDistMeters(lat,lon,s);
             double cornerD=cornerDistMeters(lat,lon,s);
-            for(int y=surfaceY;y<baseY;y++){
+            // the ground itself stays: only what stands on it makes room
+            for(int y=surfaceY+1;y<baseY;y++){
                 if(y>maxY)break;
                 pos.set(bx,y,bz);
                 if(isRoadBlock(
@@ -2678,7 +1909,8 @@ public boolean generateStructuresFromList(
                 setOwned(chunk, pos,AIR,false);}
         if(isInterior||isWall||isCorner)
             placeRoof(chunk,pos,bx,bz,baseY,
-                wallHeight,maxY,s,lat,lon,style);}
+                wallHeight,maxY,s,lat,lon,style);
+        return true;}
 
     private static boolean isNaturalCanopyOrPlantBlock(BlockState st){
         if(st==null||st.isAir())return false;
@@ -2738,7 +1970,7 @@ public boolean generateStructuresFromList(
             if(isNaturalCanopyOrPlantBlock(chunk.getBlockState(pos)))
                 setOwned(chunk, pos,AIR,false);}}
 
-    private void placeBuildingPart(ChunkAccess chunk,
+    private boolean placeBuildingPart(ChunkAccess chunk,
             BlockPos.MutableBlockPos pos,
             int bx,int bz,int surfaceY,
             OsmStructureIndex.OsmStructure s,
@@ -2746,22 +1978,25 @@ public boolean generateStructuresFromList(
             List<OsmStructureIndex.OsmStructure> roads,
             List<OsmStructureIndex.OsmStructure> bridges,
             boolean hasGroundPartOrHull){
-        if(UndergroundPlan.explicitlyNoAboveGroundLevels(s.rawTags)
-                && !"roof".equalsIgnoreCase(s.subType))return;
-        if(!s.containsPoint(lat,lon))return;
+        if(OsmLayerRules.explicitlyNoAboveGroundLevels(s.rawTags)
+                && !"roof".equalsIgnoreCase(s.subType))return false;
+        if(!s.containsPoint(lat,lon))return false;
         int bh=hashOsmId(s.osmId);
         BuildingStyle style=applyTagMappingOverrides(
             (s.colour!=null&&!s.colour.isEmpty())
             ?colourStyle(s,bh)
             :determineBuildingStyle(s,bh), s);
-        int layerOffset=elevatedBuildingOffset(s,bridges);
+        if(s.underground)return false;
         int[] planY=getOrComputeBuildingPlanY(s,roads,bh,surfaceY);
         int flatGroundY=planY[0];
+        int layerOffset=elevatedBuildingOffset(s,bridges);
         int doorEdge=planY[1];
         int minHeightBlocks=s.minHeightBlocks();
         int baseY=flatGroundY+layerOffset
             +minHeightBlocks;
         int wallHeight=resolveWallHeight(s);
+        if(placeBridgeBody(chunk,pos,bx,bz,surfaceY,flatGroundY,wallHeight,s,lat,lon,style))
+            return false;
         // Pure S3DB dome/roof parts (where eaves == min_height and roof:height > 0,
         // e.g. Berliner Dom dome way/24044997: height=75, min_height=50, roof:height=25)
         // must have partHeight=0 so the dome starts right at min_height without an extra 4m drum!
@@ -2798,7 +2033,9 @@ public boolean generateStructuresFromList(
         // Preserve S3DB arches, colonnades, cantilevers, and lower podium lobbies:
         // only drop corner support columns beneath an elevated min_height>0 part if
         // NO ground-level building/part covers this column, and never over roads!
-        if(minHeightBlocks>0&&!hasGroundPartOrHull&&isCorner)
+        pos.set(bx,surfaceY+1,bz);
+        boolean inWater=isWaterBlock(chunk.getBlockState(pos));
+        if(minHeightBlocks>0&&!hasGroundPartOrHull&&isCorner&&!inWater)
             for(int y=Math.min(surfaceY,flatGroundY)+layerOffset;
                     y<baseY;y++){
                 if(y>maxY)break;
@@ -2822,7 +2059,8 @@ public boolean generateStructuresFromList(
                 setOwned(chunk, pos,AIR,false);}
         if(isInterior||isWall||isCorner)
             placeRoof(chunk,pos,bx,bz,baseY,
-                partHeight,maxY,s,lat,lon,style);}
+                partHeight,maxY,s,lat,lon,style);
+        return true;}
     // ================================================================
     // WALL COLUMN & STAIRS
     // ================================================================
@@ -2839,6 +2077,7 @@ public boolean generateStructuresFromList(
         }
         if (railways != null) {
             for (OsmStructureIndex.OsmStructure r : railways) {
+                if (r.tunnel || r.underground) continue;
                 if (r.maxLat >= s.minLat && r.minLat <= s.maxLat
                         && r.maxLon >= s.minLon && r.minLon <= s.maxLon) {
                     return true;
@@ -2854,7 +2093,7 @@ public boolean generateStructuresFromList(
             double maxDistM) {
         if (railways == null || railways.isEmpty()) return false;
         for (OsmStructureIndex.OsmStructure r : railways) {
-            if (r.indoorUpperLevel) continue;
+            if (r.tunnel || r.underground || r.indoorUpperLevel) continue;
             if (r.distanceToLine(lat, lon) <= maxDistM) return true;
         }
         return false;
@@ -3298,1053 +2537,191 @@ public boolean generateStructuresFromList(
     private void placeRoofMansard(ChunkAccess c,BlockPos.MutableBlockPos p,int bx,int bz,int rb,int rh,int my,OsmStructureIndex.OsmStructure s,double lat,double lon,BuildingStyle st){double ed=edgeDistMeters(lat,lon,s);double mi=Math.max(1,maxInsetMeters(s));double fr=ed/mi;int rise=fr>=0.4?rh:(int)Math.round((fr/0.4)*rh);placePitchedRoofColumn(c,p,bx,bz,rb,rise,my,st,false);}
 
     // ================================================================
-    // BRIDGE DISPATCHER
+    // BRIDGES
     // ================================================================
 
-    private void placeBridge(ChunkAccess chunk,
+    /** Builds decks, ramps and piers, see {@link OsmBridgeBuilder}. */
+    private OsmBridgeBuilder bridgeBuilder;
+    /** Bridges of the chunk that is being built. */
+    private final ThreadLocal<OsmBridgeBuilder.Chunk> activeChunkBridges=new ThreadLocal<>();
+
+    private synchronized OsmBridgeBuilder bridgeBuilder(){
+        if(bridgeBuilder==null)
+            bridgeBuilder=new OsmBridgeBuilder(index,tdf,config,new OsmBridgeBuilder.Ways(){
+                @Override public double halfWidth(OsmStructureIndex.OsmStructure s){
+                    double hw;
+                    if(s.type==OsmStructureIndex.StructureType.RAILWAY||s.isRailBridge)return 2.5;
+                    if(s.explicitWidth>0)hw=Math.min(s.explicitWidth/2.0,30.0);
+                    else if(s.type==OsmStructureIndex.StructureType.FOOTWAY
+                            ||s.type==OsmStructureIndex.StructureType.CYCLEWAY)hw=1.0;
+                    else if(s.type==OsmStructureIndex.StructureType.BRIDGE&&isPathSubType(s.subType))hw=1.5;
+                    else hw=roadHW(s.subType!=null?s.subType:"secondary",s.lanes);
+                    if(s.type==OsmStructureIndex.StructureType.BRIDGE&&isPathSubType(s.subType))hw=Math.max(hw,1.0);
+                    return hw*config.roadWidthScale;}
+                @Override public BlockState surface(OsmStructureIndex.OsmStructure s){
+                    if(s.isRailBridge)return ROAD_GRAVEL;
+                    BlockState own=s.rawTags==null||s.rawTags.isEmpty()?null
+                        :OsmBlockMappingRegistry.resolveTagOverride(isPathSubType(s.subType)
+                            ?OsmBlockMappingRegistry.ROLE_FOOTWAY_SURFACE
+                            :OsmBlockMappingRegistry.ROLE_ROAD_SURFACE,s.rawTags);
+                    if(own!=null)return own;
+                    if(!isPathSubType(s.subType))return roadSurf(s.subType,s.surface);
+                    if("cycleway".equals(s.subType))return RED_CONCRETE;
+                    return s.surface==null?SIDEWALK:switch(s.surface.toLowerCase(java.util.Locale.ROOT)){
+                        case "wood"->OAK_PLANKS;
+                        case "metal","metal_grid"->Blocks.LIGHT_GRAY_CONCRETE.defaultBlockState();
+                        case "paving_stones"->STONE_BRICK;
+                        case "bricks","brick"->Blocks.BRICKS.defaultBlockState();
+                        case "gravel","fine_gravel","compacted"->ROAD_GRAVEL;
+                        default->SIDEWALK;};}
+                @Override public boolean pavement(OsmStructureIndex.OsmStructure s){
+                    if(s.type==OsmStructureIndex.StructureType.RAILWAY||!hasSW(s.subType))return false;
+                    if(s.type!=OsmStructureIndex.StructureType.BRIDGE)return true;
+                    String v=s.rawTags==null?null:s.rawTags.get("sidewalk");
+                    return !"no".equals(v)&&!"none".equals(v)&&!"separate".equals(v);}
+                @Override public BlockState marking(OsmStructureIndex.OsmStructure s,double dist,double hw){
+                    if(config.buildingDetail<2||!isMain(s.subType)||!markingsExistNow())return null;
+                    return dist<0.3?ROAD_MARKING_YELLOW:Math.abs(dist-hw)<0.4?ROAD_MARKING_WHITE:null;}
+                @Override public BlockState step(OsmStructureIndex.OsmStructure s,Direction up){
+                    BlockState base=s.escalator?POLISHED_ANDESITE:selectOutdoorStepBase(s);
+                    return up==null?base:s.escalator
+                        ?TunnelGeometry.makeStairState(Blocks.POLISHED_ANDESITE_STAIRS,up)
+                        :stepStairState(base,up);}
+                @Override public BlockState paint(OsmStructureIndex.OsmStructure s){
+                    return s.colour==null||s.colour.isBlank()?null:colourToBlock(s.colour,false);}
+            });
+        return bridgeBuilder;}
+
+    private static boolean isPathSubType(String sub){
+        return sub!=null&&switch(sub){
+            case "footway","path","pedestrian","steps","corridor","bridleway","cycleway"->true;
+            default->false;};}
+
+    /** All bridges and ramps of one chunk, from every structure around it. */
+    OsmBridgeBuilder.Chunk bridgesOf(int cx,int cz,
+            List<OsmStructureIndex.OsmStructure> structures){
+        return bridgeBuilder().chunk(cx,cz,structures);}
+
+    /** Bridges of the chunk that the live path works on, or null when it is done. */
+    void useBridges(OsmBridgeBuilder.Chunk bridges){
+        if(bridges==null)activeChunkBridges.remove();
+        else activeChunkBridges.set(bridges);}
+
+    /** Works out the bridges of a chunk ahead of time, away from the server thread. */
+    void prepareBridges(int chunkX,int chunkZ,
+            List<OsmStructureIndex.OsmStructure> structures){
+        if(!config.bridges||tdf==null)return;
+        try{bridgesOf(chunkX<<4,chunkZ<<4,structures);}
+        catch(RuntimeException e){
+            LOGGER.warn("Bridges of chunk [{},{}] not prepared: {}",chunkX,chunkZ,e.toString());}}
+
+    private void placeBridges(ChunkAccess chunk,
             BlockPos.MutableBlockPos pos,
-            int bx,int bz,int sy,
-            OsmStructureIndex.OsmStructure s,
-            double lat,double lon,
-            List<OsmStructureIndex.OsmStructure> roads,
-            List<OsmStructureIndex.OsmStructure>
-            railways,
-            List<OsmStructureIndex.OsmStructure>
-            allBridges){
-        double hw=(s.explicitWidth>0
-            ?Math.min(s.explicitWidth/2.0,30.0)
-            :roadHW(
-                s.subType!=null?s.subType:"secondary",
-                s.lanes))*config.roadWidthScale;
-        double dist=s.distanceToLine(lat,lon);
-        if(dist>hw+2.0)return;
-
-        int maxY=chunk.getMaxBuildHeight()-2;
-        double totalLen=bridgeTotalLength(s);
-        double dfnStart=distAlongLine(lat,lon,s,true);
-        double dfnEnd=distAlongLine(lat,lon,s,false);
-        double dfn=Math.min(dfnStart,dfnEnd);
-
-        dfn=getAdjustedDistFromEnd(dfn,s,allBridges);
-
-        int maxRise=OsmLayerRules
-            .effectiveBridgeLayer(s.layer)*BRIDGE_HEIGHT;
-        int deckRise;
-        // ── ENDPOINT ANCHORS (all bridges) ───────────────────
-        // A way end sharing a node with another elevated bridge
-        // is a CONTINUATION or JUNCTION, not a place to ramp
-        // down. Three cases from real Hyderabad Metro data:
-        //  - segmented viaduct (Line 3 = many ways, same layer):
-        //    without anchors every segment boundary dipped the
-        //    deck to the ground and short (<10 m) segments
-        //    dropped to rise 0 entirely;
-        //  - connector ramp 850869297 (no layer): interpolate
-        //    between the two anchor decks (16b -> 32b);
-        //  - genuine bridge end (no shared node): ramp to
-        //    ground as always.
-        int[] anchors=connectorAnchors(s,allBridges);
-        boolean aS=anchors[0]>=0,aE=anchors[1]>=0;
-        if(s.layer==0&&(aS||aE)){
-            // unlayered connector: deck interpolates between
-            // anchor heights (unanchored end ramps from ground)
-            int rStart=Math.max(0,anchors[0]);
-            int rEnd=Math.max(0,anchors[1]);
-            double t=totalLen>0
-                ?Math.max(0,Math.min(1,
-                    dfnStart/totalLen)):0;
-            deckRise=(int)Math.round(
-                rStart+(rEnd-rStart)*t);
-            maxRise=Math.max(Math.max(rStart,rEnd),
-                BRIDGE_HEIGHT);
-            if(crossLogged.add(s.osmId*31))
-                LOGGER.info("CONNECTOR BRIDGE: {} "
-                    +"(no layer) anchored {}b -> {}b "
-                    +"via shared nodes — deck "
-                    +"interpolated between decks",
-                    s.osmId,rStart,rEnd);
-        }else if(aS&&aE){
-            // continuation segment: full rise end to end,
-            // even for tiny (<10 m) segments
-            deckRise=maxRise;
-            if(crossLogged.add(s.osmId*31))
-                LOGGER.info("BRIDGE CONTINUATION: {} "
-                    +"anchored at both ends — no "
-                    +"mid-viaduct dip",s.osmId);
-        }else{
-            // ramp only at UNANCHORED ends
-            double dS=aS?Double.MAX_VALUE:dfnStart;
-            double dE=aE?Double.MAX_VALUE:dfnEnd;
-            double dfnEff=Math.min(dS,dE);
-            if(dfnEff==Double.MAX_VALUE)dfnEff=totalLen;
-            dfnEff=getAdjustedDistFromEnd(
-                dfnEff,s,allBridges);
-            deckRise=computeDeckRise(
-                dfnEff,Math.max(totalLen,10.5),maxRise);
-            if((aS||aE)&&crossLogged.add(s.osmId*31))
-                LOGGER.info("BRIDGE CONTINUATION: {} "
-                    +"anchored at {} end — ramp only "
-                    +"at the free end",s.osmId,
-                    aS?"start":"end");
-        }
-        int deckY=sy+deckRise;
-        int deckBase=deckY-1;
-        if(deckY>maxY)return;
-
-        // ── CROSSING PROTECTION ───────────────────────────────
-        // The corridor pre-clear below removes "stale" building/
-        // road blocks — but a CROSSING bridge's deck IS road+
-        // smoothstone, so a layer-2 bridge was slicing the
-        // layer-1 deck out of the overlap (and the lower bridge
-        // was cutting the upper one's pillars). Compute the deck
-        // bands of every other bridge crossing this column and
-        // treat them as untouchable. Endpoint merges were already
-        // handled (LAYER_END_SEPARATION_M); this covers mid-span
-        // crossings like green-over-blue at Parade Ground.
-        List<int[]> guard=new ArrayList<>();
-        List<Integer> rises=new ArrayList<>();
-        boolean higherCrossing=false;
-        if(allBridges!=null)
-            for(OsmStructureIndex.OsmStructure b:
-                    allBridges){
-                if(b.osmId==s.osmId)continue;
-                double bHw=(b.explicitWidth>0
-                    ?Math.min(b.explicitWidth/2.0,30.0)
-                    :roadHW(b.subType!=null
-                        ?b.subType:"secondary",
-                        b.lanes))*config.roadWidthScale;
-                if(b.distanceToLine(lat,lon)>bHw+1.5)
-                    continue;
-                int bRise;
-                if(b.layer!=0){
-                    bRise=OsmLayerRules
-                        .effectiveBridgeLayer(b.layer)
-                        *BRIDGE_HEIGHT;
-                }else{
-                    // Unlayered crossing bridge may be a
-                    // connector ramp — its deck here is the
-                    // anchor interpolation, not the default 8.
-                    int[] bAnch=connectorAnchors(b,allBridges);
-                    if(bAnch[0]>=0||bAnch[1]>=0){
-                        double bLen=bridgeTotalLength(b);
-                        double bt=bLen>0
-                            ?Math.max(0,Math.min(1,
-                                distAlongLine(lat,lon,b,true)
-                                    /bLen)):0;
-                        bRise=(int)Math.round(
-                            Math.max(0,bAnch[0])
-                            +(Math.max(0,bAnch[1])
-                                -Math.max(0,bAnch[0]))*bt);
-                    }else{
-                        bRise=BRIDGE_HEIGHT;
-                    }
-                }
-                // deckBase-1 .. deck+rail/railing headroom
-                guard.add(new int[]{
-                    sy+bRise-2,sy+bRise+2});
-                rises.add(bRise);
-                if(bRise>deckRise)higherCrossing=true;
-                if(crossLogged.add(
-                        Math.min(s.osmId,b.osmId)*31
-                        +Math.max(s.osmId,b.osmId)))
-                    LOGGER.info("BRIDGE CROSSING: {} "
-                        +"(layer={}) and {} (layer={}) "
-                        +"share a column — decks "
-                        +"mutually protected",
-                        s.osmId,s.layer,
-                        b.osmId,b.layer);
-            }
-        deckGuard.set(guard);
-        crossingRises.set(rises);
-        try{
-
-        if(deckRise>0)
-            for(int y=sy;y<=deckY+6;y++){
-                if(y>maxY)break;
-                if(inGuardBands(y,guard))continue;
-                pos.set(bx,y,bz);
-                BlockState existing=
-                    chunk.getBlockState(pos);
-                // A higher bridge crosses here: its stone-brick
-                // pillars pass through our corridor — spare them.
-                if(higherCrossing
-                        &&existing.is(Blocks.STONE_BRICKS))
-                    continue;
-                if(isBuildingBlock(existing))
-                    setOwned(chunk, pos,AIR,false);
-                else if(isRoadBlock(existing))
-                    setOwned(chunk, pos,AIR,false);}
-
-        int towerH=dynamicTowerHeight(totalLen);
-        int pillarSpacing=
-            dynamicPillarSpacing(totalLen);
-        double archSpan=dynamicArchSpan(totalLen);
-
-        BridgeStructure bs=resolveEffectiveBridgeStructure(
-            s,totalLen,hw,maxRise);
-        switch(bs){
-            case SUSPENSION->{
-                fillRampSolid(chunk,pos,bx,bz,sy,deckBase,
-                    deckRise,maxRise);
-                boolean used=BridgeGeometryTest.placeOsmWayColumn(
-                    osmGeomWriter(chunk,pos,bx,bz),
-                    BridgeGeometryTest.BridgeType.SUSPENSION,
-                    bx,bz,
-                    pillarFootingY(chunk,pos,bx,bz,sy),
-                    sy,deckY,
-                    s.nodes,lat,lon,hw,
-                    // towers/cables: man_made=bridge outline only
-                    "bridge".equals(s.subType),
-                    !"bridge".equals(s.subType),
-                    // null = outline pylon offset. For the
-                    // outline, pin pylons to carriageway
-                    // parapets so they are not in the lanes.
-                    "bridge".equals(s.subType)
-                        ?carriagewayParapet(lat,lon,s,allBridges)
-                        :null);
-                if(!used)
-                    placeBridgeSuspension(chunk,pos,bx,bz,sy,
-                        deckY,deckBase,dist,hw,totalLen,dfn,
-                        maxRise,deckRise,maxY,s,lat,lon,roads,
-                        railways,towerH,pillarSpacing);
-                else if(geomLogged.add(s.osmId))
-                    LOGGER.info("BRIDGE GEOM: {} '{}' "
-                        +"SUSPENSION via BridgeGeometryTest "
-                        +"nodes={} length={}m",
-                        s.osmId,
-                        s.name!=null?s.name:"?",
-                        s.nodes.length,
-                        (int)Math.round(totalLen));}
-            case CABLE_STAYED->placeBridgeCableStayed(chunk,pos,bx,bz,sy,deckY,deckBase,dist,hw,totalLen,dfn,maxRise,deckRise,maxY,s,lat,lon,roads,railways,towerH,pillarSpacing);
-            case ARCH->placeBridgeArch(chunk,pos,bx,bz,sy,deckY,deckBase,dist,hw,totalLen,dfn,maxRise,deckRise,maxY,s,lat,lon,roads,railways,archSpan,pillarSpacing);
-            case TRUSS->placeBridgeTruss(chunk,pos,bx,bz,sy,deckY,deckBase,dist,hw,totalLen,dfn,maxRise,deckRise,maxY,s,lat,lon,roads,railways,pillarSpacing);
-            case VIADUCT->placeBridgeViaduct(chunk,pos,bx,bz,sy,deckY,deckBase,dist,hw,totalLen,dfn,maxRise,deckRise,maxY,s,lat,lon,roads,railways,pillarSpacing);
-            case PEDESTRIAN->placeBridgePedestrian(chunk,pos,bx,bz,sy,deckY,deckBase,dist,hw,totalLen,dfn,maxRise,deckRise,maxY,s,lat,lon);
-            case ROPE->placeBridgeRope(chunk,pos,bx,bz,sy,deckY,deckBase,dist,hw,totalLen,dfn,maxRise,deckRise,maxY,s,lat,lon);
-            case AQUEDUCT->placeBridgeAqueduct(chunk,pos,bx,bz,sy,deckY,deckBase,dist,hw,totalLen,dfn,maxRise,deckRise,maxY,s,lat,lon,pillarSpacing);
-            case MOVABLE->placeBridgeMovable(chunk,pos,bx,bz,sy,deckY,deckBase,dist,hw,totalLen,dfn,maxRise,deckRise,maxY,s,lat,lon,roads,railways,towerH);
-            case BOARDWALK->placeBridgeBoardwalk(chunk,pos,bx,bz,sy,deckY,deckBase,dist,hw,totalLen,dfn,maxRise,deckRise,maxY,s,lat,lon);
-            case CANTILEVER->placeBridgeCantilever(chunk,pos,bx,bz,sy,deckY,deckBase,dist,hw,totalLen,dfn,maxRise,deckRise,maxY,s,lat,lon,roads,railways,pillarSpacing);
-            case COVERED->placeBridgeCovered(chunk,pos,bx,bz,sy,deckY,deckBase,dist,hw,totalLen,dfn,maxRise,deckRise,maxY,s,lat,lon,roads,railways,pillarSpacing);
-            case LOW_WATER_CROSSING->placeBridgeLowWaterCrossing(chunk,pos,bx,bz,sy,dist,hw,maxY,s,lat,lon);
-            case TRESTLE->placeBridgeTrestle(chunk,pos,bx,bz,sy,deckY,deckBase,dist,hw,totalLen,dfn,maxRise,deckRise,maxY,s,lat,lon,roads,railways,pillarSpacing);
-            case FLOATING->placeBridgeFloating(chunk,pos,bx,bz,sy,dist,hw,totalLen,dfn,maxY,s,lat,lon);
-            case SIMPLE_SUSPENSION->placeBridgeSimpleSuspension(chunk,pos,bx,bz,sy,deckY,deckBase,dist,hw,totalLen,dfn,maxRise,deckRise,maxY,s,lat,lon,towerH);
-            case HUMPBACK->placeBridgeHumpback(chunk,pos,bx,bz,sy,deckY,deckBase,dist,hw,totalLen,dfn,maxRise,deckRise,maxY,s,lat,lon,roads,railways,pillarSpacing);
-            case CLAPPER->placeBridgeClapper(chunk,pos,bx,bz,sy,deckY,deckBase,dist,hw,totalLen,dfn,maxRise,deckRise,maxY,s,lat,lon);
-            default->placeBridgeBeam(chunk,pos,bx,bz,sy,deckY,deckBase,dist,hw,totalLen,dfn,maxRise,deckRise,maxY,s,lat,lon,roads,railways,pillarSpacing,allBridges);}
-        }finally{deckGuard.remove();crossingRises.remove();}}
-
-    /**
-     * Offline Type-3 structural inference for bridges lacking an explicit
-     * {@code bridge:structure=*} tag (default {@code BEAM}). Uses name cues,
-     * material/heritage tags, rail/footway class, span length, and width.
-     */
-    private BridgeStructure resolveEffectiveBridgeStructure(
-            OsmStructureIndex.OsmStructure s,
-            double totalLen, double hw, int maxRise) {
-        if (s.bridgeStructure != null && s.bridgeStructure != BridgeStructure.BEAM) {
-            return s.bridgeStructure;
-        }
-        String nm = s.name != null ? s.name.toLowerCase(java.util.Locale.ROOT) : "";
-        if (!nm.isEmpty()) {
-            if (nm.contains("suspension")) return BridgeStructure.SUSPENSION;
-            if (nm.contains("cable-stayed") || nm.contains("cable stayed")) return BridgeStructure.CABLE_STAYED;
-            if (nm.contains("viaduct")) return BridgeStructure.VIADUCT;
-            if (nm.contains("aqueduct")) return BridgeStructure.AQUEDUCT;
-            if (nm.contains("trestle")) return BridgeStructure.TRESTLE;
-            if (nm.contains("bascule") || nm.contains("drawbridge") || nm.contains("swing bridge") || nm.contains("lift bridge")) {
-                return BridgeStructure.MOVABLE;
-            }
-            if (nm.contains("covered bridge")) return BridgeStructure.COVERED;
-            if (nm.contains("arch")) return BridgeStructure.ARCH;
-        }
-        String mat = s.material != null ? s.material.toLowerCase(java.util.Locale.ROOT) : "";
-        String sub = s.subType != null ? s.subType.toLowerCase(java.util.Locale.ROOT) : "";
-        boolean isPed = "footway".equals(sub) || "cycleway".equals(sub)
-            || "path".equals(sub) || "pedestrian".equals(sub) || "steps".equals(sub);
-        if (isPed) {
-            if ("wood".equals(mat) || "timber".equals(mat)) return BridgeStructure.BOARDWALK;
-            if (("stone".equals(mat) || "brick".equals(mat)) && totalLen <= 18.0) return BridgeStructure.HUMPBACK;
-            return BridgeStructure.PEDESTRIAN;
-        }
-        if (("stone".equals(mat) || "brick".equals(mat) || "masonry".equals(mat))
-                || (s.startYear > 0 && s.startYear < 1900)) {
-            if (totalLen >= 90.0) return BridgeStructure.VIADUCT;
-            if (totalLen >= 16.0) return BridgeStructure.ARCH;
-        }
-        if (s.isRailBridge) {
-            if ("wood".equals(mat)) return BridgeStructure.TRESTLE;
-            if (totalLen >= 140.0) return BridgeStructure.VIADUCT;
-            if (totalLen >= 55.0) return BridgeStructure.TRUSS;
-            return BridgeStructure.BEAM;
-        }
-        if (totalLen >= 420.0 && hw >= 6.0) return BridgeStructure.SUSPENSION;
-        if (totalLen >= 240.0 && hw >= 5.0) return BridgeStructure.CABLE_STAYED;
-        if (totalLen >= 160.0 && maxRise >= BRIDGE_HEIGHT) return BridgeStructure.VIADUCT;
-        if ("steel".equals(mat) && totalLen >= 50.0) return BridgeStructure.TRUSS;
-        return BridgeStructure.BEAM;
-    }
-
-    // ── CROSSING GUARD STATE ──────────────────────────────────
-    // Deck bands (y ranges) of OTHER bridges crossing the column
-    // currently being placed. Set by placeBridge, honoured by
-    // clearAboveDeck so neither deck erases the other.
-    private final ThreadLocal<List<int[]>> deckGuard =
-        ThreadLocal.withInitial(ArrayList::new);
-    /** Rises (blocks above ground) of bridges crossing the
-     *  current column — lets pillar placement dodge lower decks. */
-    private final ThreadLocal<List<Integer>> crossingRises =
-        ThreadLocal.withInitial(ArrayList::new);
-    private final Set<Long> crossLogged =
-        java.util.concurrent.ConcurrentHashMap.newKeySet();
-    private final Set<Long> geomLogged =
-        java.util.concurrent.ConcurrentHashMap.newKeySet();
-
-    private BridgeGeometryTest.BlockWriter osmGeomWriter(
-            ChunkAccess chunk,
-            BlockPos.MutableBlockPos pos,
-            int bx, int bz){
-        return new BridgeGeometryTest.BlockWriter(){
-            @Override public void set(int x,int y,int z,
-                    BlockState state){
-                if(x!=bx||z!=bz)return;
-                if(y<chunk.getMinBuildHeight()
-                        ||y>=chunk.getMaxBuildHeight())
-                    return;
-                pos.set(x,y,z);
-                setOwned(chunk,pos,state,false);}
-            @Override public int minY(){
-                return chunk.getMinBuildHeight();}
-            @Override public int maxY(){
-                return chunk.getMaxBuildHeight();}};
-    }
-
-    private static boolean inGuardBands(
-            int y,List<int[]> bands){
-        for(int[] b:bands)
-            if(y>=b[0]&&y<=b[1])return true;
-        return false;}
-
-    // ── CONNECTOR BRIDGES (interchange ramps) ─────────────────
-    // Way 850869297: bridge, railway=subway, service=siding, NO
-    // layer tag — but its first node sits ON Line 3 (layer=2) and
-    // its last node ON Line 2 (layer=4). It is the ramp between
-    // the two decks. Untagged it defaulted to rise 8: below both,
-    // connected to neither. Evidence rule again — the deck height
-    // comes from the bridges it TOUCHES: anchor each endpoint to
-    // the layered bridge sharing that node, then interpolate the
-    // deck linearly along the way (+16 at one end -> +32 at the
-    // other). An endpoint with no anchor ramps from ground (0).
-    private final java.util.concurrent.ConcurrentHashMap<Long,int[]>
-        connectorAnchorCache =
-            new java.util.concurrent.ConcurrentHashMap<>();
-
-    private int[] connectorAnchors(
-            OsmStructureIndex.OsmStructure s,
-            List<OsmStructureIndex.OsmStructure> allBridges){
-        int[] c=connectorAnchorCache.get(s.osmId);
-        if(c!=null)return c;
-        int[] r=new int[]{
-            endpointAnchorRise(s.startNode(),s,allBridges),
-            endpointAnchorRise(s.endNode(),s,allBridges)};
-        // RUN-10 FIX: cache only COMPLETE results. An anchor can
-        // be "missing" merely because the neighbour bridge is not
-        // in this chunk's local list yet — 850869297 got 16b->0b
-        // frozen because Line 2 (611277268) arrived two minutes
-        // later. Absence is PENDING, never truth: incomplete
-        // results are recomputed until both ends resolve.
-        if(r[0]>=0&&r[1]>=0)
-            connectorAnchorCache.put(s.osmId,r);
-        return r;}
-
-    /** Rise (blocks) of another bridge sharing this node's
-     *  coordinates, or -1. The shared node may be ANYWHERE in the
-     *  other way (junctions are usually mid-way). Unlayered
-     *  neighbours anchor at the default deck height, so ordinary
-     *  road bridges split into several ways stay level across
-     *  segment boundaries too. */
-    private int endpointAnchorRise(
-            OsmStructureIndex.OsmNode n,
-            OsmStructureIndex.OsmStructure s,
-            List<OsmStructureIndex.OsmStructure> allBridges){
-        if(n==null||allBridges==null)return -1;
-        final double EPS=2e-6; // ~0.2 m: same OSM node
-        int best=-1;
-        for(OsmStructureIndex.OsmStructure b:allBridges){
-            if(b.osmId==s.osmId)continue;
-            if(n.lat<b.minLat-EPS||n.lat>b.maxLat+EPS
-                ||n.lon<b.minLon-EPS||n.lon>b.maxLon+EPS)
-                continue;
-            for(OsmStructureIndex.OsmNode bn:b.nodes)
-                if(Math.abs(bn.lat-n.lat)<EPS
-                        &&Math.abs(bn.lon-n.lon)<EPS){
-                    best=Math.max(best,
-                        OsmLayerRules.effectiveBridgeLayer(
-                            b.layer)*BRIDGE_HEIGHT);
-                    break;}
-        }
-        return best;}
-
-    // ================================================================
-    // BRIDGE COMMON HELPERS
-    // ================================================================
-
-    private void placeDeckSurface(ChunkAccess chunk,BlockPos.MutableBlockPos pos,int bx,int bz,int deckY,int maxY,OsmStructureIndex.OsmStructure s,double dist,double hw){if(deckY>maxY)return;pos.set(bx,deckY,bz);if(s.isRailBridge){setOwned(chunk, pos,ROAD_GRAVEL,false);if(dist<0.8&&deckY+1<=maxY){pos.set(bx,deckY+1,bz);setOwned(chunk, pos,RAIL,false);}}else{setOwned(chunk, pos,roadSurf(s.subType,s.surface),false);if(config.buildingDetail>=2&&isMain(s.subType)&&markingsExistNow()){if(dist<0.3){pos.set(bx,deckY,bz);setOwned(chunk, pos,ROAD_MARKING_YELLOW,false);}else if(Math.abs(dist-hw)<0.4){pos.set(bx,deckY,bz);setOwned(chunk, pos,ROAD_MARKING_WHITE,false);}}}}
-    private void clearAboveDeck(ChunkAccess chunk,BlockPos.MutableBlockPos pos,int bx,int bz,int deckY,int maxY,boolean isRail,int clearHeight){
-        // Headroom carve for THIS deck — but a crossing bridge's
-        // deck band overhead is not "obstruction", it is the other
-        // bridge. Skip guarded y-bands (see placeBridge).
-        List<int[]> guard=deckGuard.get();
-        int from=isRail?deckY+2:deckY+1;
-        for(int h=from;h<=deckY+clearHeight;h++){
-            if(h>maxY)break;
-            if(inGuardBands(h,guard))continue;
-            pos.set(bx,h,bz);
-            if(!chunk.getBlockState(pos).isAir())
-                setOwned(chunk, pos,AIR,false);}}
-    private void fillRampSolid(ChunkAccess chunk,BlockPos.MutableBlockPos pos,int bx,int bz,int sy,int deckBase,int deckRise,int maxRise){if(deckRise>0&&deckRise<maxRise)for(int y=sy;y<deckBase;y++){pos.set(bx,y,bz);BlockState e=chunk.getBlockState(pos);if(e.isAir())setOwned(chunk, pos,y<=0?Blocks.DEEPSLATE.defaultBlockState():Blocks.STONE.defaultBlockState(),false);}}
-    private void placeStandardRailing(ChunkAccess chunk,BlockPos.MutableBlockPos pos,int bx,int bz,int sy,int deckY,int deckBase,int maxY,int deckRise,BlockState railingBlock,BlockState deckBlock){if(deckRise>=2){if(deckBase>sy&&deckBase<=maxY){pos.set(bx,deckBase,bz);setOwned(chunk, pos,deckBlock,false);}if(deckY<=maxY){pos.set(bx,deckY,bz);setOwned(chunk, pos,deckBlock,false);}if(deckY+1<=maxY){pos.set(bx,deckY+1,bz);setOwned(chunk, pos,railingBlock,false);}}else{pos.set(bx,sy,bz);setOwned(chunk, pos,SIDEWALK,false);clearSafe(chunk,pos,bx,bz,sy,1);}}
-    private boolean isPillarBlocked(double lat,double lon,OsmStructureIndex.OsmStructure s,List<OsmStructureIndex.OsmStructure> roads,List<OsmStructureIndex.OsmStructure> railways){
-        for(OsmStructureIndex.OsmStructure road:roads){if(road.osmId==s.osmId)continue;if(road.distanceToLine(lat,lon)<=roadHWFor(road)*config.roadWidthScale)return true;}
-        for(OsmStructureIndex.OsmStructure rail:railways){if(rail.osmId==s.osmId)continue;if(rail.distanceToLine(lat,lon)<=2.5)return true;}
-        // A pillar may not land on a LOWER crossing bridge's deck
-        // (upper metro line's pillar punching through the lower
-        // line at an interchange). Real engineering puts the pier
-        // beside the lower deck; we simply skip that column — the
-        // next spacing slot lands clear of the crossing.
-        int ownRise=OsmLayerRules.effectiveBridgeLayer(s.layer)*BRIDGE_HEIGHT;
-        for(int r:crossingRises.get())
-            if(r<ownRise)return true;
-        return false;}
-    private int pillarFootingY(ChunkAccess chunk,BlockPos.MutableBlockPos pos,int bx,int bz,int fromY){int minY=chunk.getMinBuildHeight();int y=fromY;while(y>minY){pos.set(bx,y-1,bz);if(!isWaterOrAir(chunk.getBlockState(pos)))break;y--;}return y;}
-    private void placeThickPillar(ChunkAccess chunk,BlockPos.MutableBlockPos pos,int bx,int bz,int sy,int deckBase,int maxY,BlockState pillarBlock,boolean isMajor){int foot=pillarFootingY(chunk,pos,bx,bz,sy);for(int y=foot;y<=deckBase;y++){pos.set(bx,y,bz);if(isWaterOrAir(chunk.getBlockState(pos)))setOwned(chunk, pos,pillarBlock,false);}if(isMajor){int cx2=chunk.getPos().getMinBlockX(),cz2=chunk.getPos().getMinBlockZ();for(int dx=-1;dx<=0;dx++)for(int dz=-1;dz<=0;dz++){if(dx==0&&dz==0)continue;int nx=bx+dx,nz=bz+dz;int lx=nx-cx2,lz=nz-cz2;if(lx<0||lx>=16||lz<0||lz>=16)continue;int nFoot=pillarFootingY(chunk,pos,nx,nz,sy);for(int y=nFoot;y<=deckBase;y++){pos.set(nx,y,nz);if(isWaterOrAir(chunk.getBlockState(pos)))setOwned(chunk, pos,pillarBlock,false);}}}}
-    private void placeStandardPillars(ChunkAccess chunk,BlockPos.MutableBlockPos pos,int bx,int bz,int sy,int deckBase,int maxY,double dist,double hw,double totalLen,int deckRise,int maxRise,OsmStructureIndex.OsmStructure s,double lat,double lon,List<OsmStructureIndex.OsmStructure> roads,List<OsmStructureIndex.OsmStructure> railways,int pillarSpacing,BlockState pillarBlock){if(deckRise!=maxRise||totalLen<=10.0)return;if(Math.abs(dist-hw)>1.2)return;double along=distAlongLine(lat,lon,s,true);if((along%pillarSpacing)>=1.5)return;if(isPillarBlocked(lat,lon,s,roads,railways))return;int pilH=deckBase-sy;if(pilH<dynamicMinPillarHeight(deckBase,sy))return;placeThickPillar(chunk,pos,bx,bz,sy,deckBase,maxY,pillarBlock,false);}
-    /**
-     * Default beam pier. Three parts, all below the road:
-     *   footing  — cobble pad, slightly wider than the deck
-     *   shaft    — stone-brick legs at the edges (and centre
-     *              on wide decks), never in the driving lane
-     *   cap      — polished-andesite hammerhead under the
-     *              full deck width
-     */
-    private void placeBeamPier(
-            ChunkAccess chunk,
-            BlockPos.MutableBlockPos pos,
-            int bx,int bz,int sy,int deckBase,int maxY,
-            double dist,double hw,double totalLen,
-            int deckRise,int maxRise,
-            OsmStructureIndex.OsmStructure s,
-            double lat,double lon,
-            List<OsmStructureIndex.OsmStructure> roads,
-            List<OsmStructureIndex.OsmStructure> railways,
-            int pillarSpacing){
-        if(deckRise!=maxRise||totalLen<=10.0)return;
-        if(dist>hw+1.2)return;
-        int span=Math.max(12,pillarSpacing);
-        double along=distAlongLine(lat,lon,s,true);
-        if((along%span)>=2.0)return;
-        if(isPillarBlocked(lat,lon,s,roads,railways))return;
-        int pilH=deckBase-sy;
-        if(pilH<dynamicMinPillarHeight(deckBase,sy))return;
-        int foot=pillarFootingY(chunk,pos,bx,bz,sy);
-        int capTop=Math.min(maxY,deckBase);
-        int capBot=Math.max(foot,deckBase-1);
-        boolean onDeck=dist<=hw+0.05;
-        boolean shaft=dist<0.9
-            ||Math.abs(dist-hw)<1.2
-            ||(hw>=5.0&&Math.abs(dist-hw*0.5)<0.9);
-        if(dist<=hw+1.2){
-            int fTop=Math.min(foot+1,capBot);
-            for(int y=foot;y<=fTop;y++){
-                pos.set(bx,y,bz);
-                if(isWaterOrAir(chunk.getBlockState(pos)))
-                    setOwned(chunk,pos,COBBLESTONE,false);}}
-        if(shaft&&onDeck){
-            int shaftTop=capBot-1;
-            for(int y=foot+2;y<=shaftTop;y++){
-                pos.set(bx,y,bz);
-                if(isWaterOrAir(chunk.getBlockState(pos)))
-                    setOwned(chunk,pos,BRIDGE_PILLAR,false);}}
-        if(onDeck){
-            for(int y=capBot;y<=capTop;y++){
-                pos.set(bx,y,bz);
-                setOwned(chunk,pos,POLISHED_ANDESITE,false);}}}
-
-    // ================================================================
-    // ALL BRIDGE TYPES
-    // ================================================================
-
-    /** True when a man_made=bridge outline (suspension / cable-
-     *  stayed) already owns this column. Carriageway beam piers
-     *  must not stand in the lake next to those pylons. */
-    private boolean specialSpanOwnsSupports(
-            double lat,double lon,
-            OsmStructureIndex.OsmStructure s,
-            List<OsmStructureIndex.OsmStructure> allBridges){
-        if(allBridges==null)return false;
-        for(OsmStructureIndex.OsmStructure b:allBridges){
-            if(b.osmId==s.osmId)continue;
-            if(!"bridge".equals(b.subType))continue;
-            if(b.bridgeStructure!=BridgeStructure.SUSPENSION
-                    &&b.bridgeStructure!=BridgeStructure.CABLE_STAYED)
-                continue;
-            double bHw=b.explicitWidth>0
-                ?Math.min(b.explicitWidth/2.0,30.0)
-                :20.0;
-            if(b.distanceToLine(lat,lon)<=bHw+2.0)
-                return true;}
-        return false;}
-    /**
-     * True when this column is on a highway-bridge parapet
-     * and not in the traffic interior. False = skip pylons.
-     * null = no carriageway nearby, use outline offset.
-     */
-    private Boolean carriagewayParapet(
-            double lat,double lon,
-            OsmStructureIndex.OsmStructure outline,
-            List<OsmStructureIndex.OsmStructure> allBridges){
-        if(allBridges==null)return null;
-        boolean saw=false, edge=false, interior=false;
-        for(OsmStructureIndex.OsmStructure b:allBridges){
-            if(b.osmId==outline.osmId)continue;
-            if(b.type!=OsmStructureIndex.StructureType.BRIDGE)
-                continue;
-            if("bridge".equals(b.subType))continue;
-            double bHw=(b.explicitWidth>0
-                ?Math.min(b.explicitWidth/2.0,30.0)
-                :roadHW(b.subType!=null?b.subType:"secondary",
-                    b.lanes))*config.roadWidthScale;
-            double d=b.distanceToLine(lat,lon);
-            if(d>bHw+8.0)continue;
-            saw=true;
-            if(d<=bHw-1.0)interior=true;
-            if(Math.abs(d-bHw)<1.8)edge=true;}
-        if(!saw)return null;
-        return !interior && edge;}
-
-    private void placeBridgeBeam(ChunkAccess chunk,BlockPos.MutableBlockPos pos,int bx,int bz,int sy,int deckY,int deckBase,double dist,double hw,double totalLen,double dfn,int maxRise,int deckRise,int maxY,OsmStructureIndex.OsmStructure s,double lat,double lon,List<OsmStructureIndex.OsmStructure> roads,List<OsmStructureIndex.OsmStructure> railways,int pillarSpacing,List<OsmStructureIndex.OsmStructure> allBridges){
-        if(dist<=hw){
-            if(deckBase>sy&&deckBase<=maxY){pos.set(bx,deckBase,bz);setOwned(chunk,pos,BRIDGE_DECK,false);}
-            if(Math.abs(dist-hw)<0.6&&deckBase>sy&&deckBase<=maxY){pos.set(bx,deckBase,bz);setOwned(chunk,pos,BRIDGE_STONE,false);}
-            placeDeckSurface(chunk,pos,bx,bz,deckY,maxY,s,dist,hw);
-            clearAboveDeck(chunk,pos,bx,bz,deckY,maxY,s.isRailBridge,5);
-            fillRampSolid(chunk,pos,bx,bz,sy,deckBase,deckRise,maxRise);
-            if(!specialSpanOwnsSupports(lat,lon,s,allBridges))
-                placeBeamPier(chunk,pos,bx,bz,sy,deckBase,maxY,dist,hw,totalLen,deckRise,maxRise,s,lat,lon,roads,railways,pillarSpacing);
-        }else if(dist<=hw+1.5)
-            placeStandardRailing(chunk,pos,bx,bz,sy,deckY,deckBase,maxY,deckRise,BRIDGE_RAILING,BRIDGE_DECK);
-    }
-
-    private void placeBridgeArch(ChunkAccess chunk,BlockPos.MutableBlockPos pos,int bx,int bz,int sy,int deckY,int deckBase,double dist,double hw,double totalLen,double dfn,int maxRise,int deckRise,int maxY,OsmStructureIndex.OsmStructure s,double lat,double lon,List<OsmStructureIndex.OsmStructure> roads,List<OsmStructureIndex.OsmStructure> railways,double archSpan,int pillarSpacing){
-        if(dist>hw+1.5)return;
-        if(dist<=hw){
-            if(deckBase>sy&&deckBase<=maxY){pos.set(bx,deckBase,bz);setOwned(chunk,pos,BRIDGE_DECK,false);}
-            placeDeckSurface(chunk,pos,bx,bz,deckY,maxY,s,dist,hw);
-            clearAboveDeck(chunk,pos,bx,bz,deckY,maxY,s.isRailBridge,5);
-            fillRampSolid(chunk,pos,bx,bz,sy,deckBase,deckRise,maxRise);
-        }else
-            placeStandardRailing(chunk,pos,bx,bz,sy,deckY,deckBase,maxY,deckRise,BRIDGE_RAILING,BRIDGE_DECK);
-        if(deckRise!=maxRise||deckBase<=sy)return;
-        double along=distAlongLine(lat,lon,s,true);
-        double posInSpan=along%archSpan;
-        boolean abutment=posInSpan<2.0||posInSpan>archSpan-2.0;
-        boolean atSide=Math.abs(dist-hw)<1.5;
-        if(abutment){
-            placeBeamPier(chunk,pos,bx,bz,sy,deckBase,maxY,dist,hw,totalLen,deckRise,maxRise,s,lat,lon,roads,railways,Math.max(4,(int)archSpan));
-            return;
-        }
-        if(dist>hw)return;
-        double t=posInSpan/archSpan;
-        double archFrac=4.0*t*(1.0-t);
-        int maxArchDepth=Math.min(deckBase-sy,8);
-        int archRise=(int)Math.round(archFrac*maxArchDepth);
-        int archY=deckBase-1-archRise;
-        if(atSide){
-            if(archY>=sy&&archY<=maxY){
-                pos.set(bx,archY,bz);
-                if(isWaterOrAir(chunk.getBlockState(pos)))
-                    setOwned(chunk,pos,BRIDGE_ARCH,false);}
-            for(int y=archY+1;y<deckBase;y++){
-                if(y<sy||y>maxY)continue;
-                pos.set(bx,y,bz);
-                if(isWaterOrAir(chunk.getBlockState(pos)))
-                    setOwned(chunk,pos,BRIDGE_STONE,false);}
-        }
-    }
-
-    private void placeBridgeTruss(ChunkAccess chunk,BlockPos.MutableBlockPos pos,int bx,int bz,int sy,int deckY,int deckBase,double dist,double hw,double totalLen,double dfn,int maxRise,int deckRise,int maxY,OsmStructureIndex.OsmStructure s,double lat,double lon,List<OsmStructureIndex.OsmStructure> roads,List<OsmStructureIndex.OsmStructure> railways,int pillarSpacing){
-        if(dist<=hw){
-            if(deckBase>sy&&deckBase<=maxY){pos.set(bx,deckBase,bz);setOwned(chunk,pos,BRIDGE_DECK,false);}
-            placeDeckSurface(chunk,pos,bx,bz,deckY,maxY,s,dist,hw);
-            clearAboveDeck(chunk,pos,bx,bz,deckY,maxY,s.isRailBridge,7);
-            fillRampSolid(chunk,pos,bx,bz,sy,deckBase,deckRise,maxRise);
-            placeBeamPier(chunk,pos,bx,bz,sy,deckBase,maxY,dist,hw,totalLen,deckRise,maxRise,s,lat,lon,roads,railways,pillarSpacing);
-            if(deckRise==maxRise&&Math.abs(dist-hw)<1.0){
-                int trussH=5;
-                double along=distAlongLine(lat,lon,s,true);
-                int ab=(int)along;
-                for(int ty=1;ty<=trussH;ty++){
-                    int trY=deckY+ty;if(trY>maxY)break;
-                    pos.set(bx,trY,bz);
-                    if(ab%2==0){setOwned(chunk,pos,BRIDGE_TRUSS,false);continue;}
-                    if(ty==((ab/2)%trussH)+1)setOwned(chunk,pos,BRIDGE_TRUSS,false);}
-                int topY=deckY+trussH;
-                if(topY<=maxY){pos.set(bx,topY,bz);setOwned(chunk,pos,BRIDGE_TRUSS,false);}
-            }
-        }else if(dist<=hw+1.5)
-            placeStandardRailing(chunk,pos,bx,bz,sy,deckY,deckBase,maxY,deckRise,BRIDGE_TRUSS,BRIDGE_DECK);
-    }
-
-    private void placeBridgeSuspension(ChunkAccess chunk,BlockPos.MutableBlockPos pos,int bx,int bz,int sy,int deckY,int deckBase,double dist,double hw,double totalLen,double dfn,int maxRise,int deckRise,int maxY,OsmStructureIndex.OsmStructure s,double lat,double lon,List<OsmStructureIndex.OsmStructure> roads,List<OsmStructureIndex.OsmStructure> railways,int towerH,int pillarSpacing){
-        boolean atEdge=Math.abs(dist-hw)<1.2;
-        boolean onDeck=dist<=hw;
-        if(onDeck){
-            if(deckBase>sy&&deckBase<=maxY){pos.set(bx,deckBase,bz);setOwned(chunk,pos,BRIDGE_DECK,false);}
-            placeDeckSurface(chunk,pos,bx,bz,deckY,maxY,s,dist,hw);
-            clearAboveDeck(chunk,pos,bx,bz,deckY,maxY,s.isRailBridge,towerH+2);
-            fillRampSolid(chunk,pos,bx,bz,sy,deckBase,deckRise,maxRise);
-        }else if(dist<=hw+1.5)
-            placeStandardRailing(chunk,pos,bx,bz,sy,deckY,deckBase,maxY,deckRise,BRIDGE_CABLE,BRIDGE_DECK);
-        if(deckRise!=maxRise)return;
-        double along=distAlongLine(lat,lon,s,true);
-        double q1=totalLen*0.20,q3=totalLen*0.80;
-        boolean atTower=Math.abs(along-q1)<3.0||Math.abs(along-q3)<3.0;
-        // pylons on the parapet, never in the lane
-        if(atTower&&atEdge){
-            int foot=pillarFootingY(chunk,pos,bx,bz,sy);
-            int top=Math.min(maxY,deckY+towerH);
-            for(int y=foot;y<=top;y++){
-                pos.set(bx,y,bz);setOwned(chunk,pos,BRIDGE_TOWER,false);}
-            if(top+1<=maxY){pos.set(bx,top+1,bz);setOwned(chunk,pos,BRIDGE_STONE,false);}
-        }
-        if(!atEdge)return;
-        double nt=Math.abs(along-q1)<Math.abs(along-q3)?q1:q3;
-        double hs=Math.max(1,totalLen*0.25);
-        double t=Math.min(1.0,Math.abs(along-nt)/hs);
-        double sf=Math.cosh(2.0*t-1.0)/Math.cosh(1.0);
-        int sag=(int)Math.round((1.0-sf)*(towerH-2));
-        int cableY=Math.max(deckY+1,deckY+towerH-sag);
-        if(cableY<=maxY){pos.set(bx,cableY,bz);setOwned(chunk,pos,BRIDGE_CABLE,false);}
-        if(along>q1&&along<q3&&((int)along)%2==0)
-            for(int hy=deckY+1;hy<cableY;hy++){
-                if(hy>maxY)break;
-                pos.set(bx,hy,bz);
-                if(chunk.getBlockState(pos).isAir())
-                    setOwned(chunk,pos,BRIDGE_CABLE,false);}
-    }
-
-    private void placeBridgeCableStayed(ChunkAccess chunk,BlockPos.MutableBlockPos pos,int bx,int bz,int sy,int deckY,int deckBase,double dist,double hw,double totalLen,double dfn,int maxRise,int deckRise,int maxY,OsmStructureIndex.OsmStructure s,double lat,double lon,List<OsmStructureIndex.OsmStructure> roads,List<OsmStructureIndex.OsmStructure> railways,int towerH,int pillarSpacing){
-        boolean atEdge=Math.abs(dist-hw)<1.2;
-        boolean outer=Math.abs(dist-(hw+1.8))<1.2;
-        boolean onDeck=dist<=hw;
-        if(onDeck){
-            if(deckBase>sy&&deckBase<=maxY){pos.set(bx,deckBase,bz);setOwned(chunk,pos,BRIDGE_DECK,false);}
-            placeDeckSurface(chunk,pos,bx,bz,deckY,maxY,s,dist,hw);
-            clearAboveDeck(chunk,pos,bx,bz,deckY,maxY,s.isRailBridge,towerH+2);
-            fillRampSolid(chunk,pos,bx,bz,sy,deckBase,deckRise,maxRise);
-        }else if(dist<=hw+2.2)
-            placeStandardRailing(chunk,pos,bx,bz,sy,deckY,deckBase,maxY,deckRise,BRIDGE_CABLE,BRIDGE_DECK);
-        if(deckRise!=maxRise)return;
-        double along=distAlongLine(lat,lon,s,true);
-        double[] pp=totalLen>180?new double[]{totalLen*0.33,totalLen*0.67}:new double[]{totalLen*0.5};
-        boolean atTower=false;
-        for(double pylonPos:pp)if(Math.abs(along-pylonPos)<3.0)atTower=true;
-        // pylons sit OUTSIDE the roadway
-        if(atTower&&outer){
-            int foot=pillarFootingY(chunk,pos,bx,bz,sy);
-            int top=Math.min(maxY,deckY+towerH);
-            for(int y=foot;y<=top;y++){
-                pos.set(bx,y,bz);setOwned(chunk,pos,BRIDGE_TOWER,false);}
-            if(top+1<=maxY){pos.set(bx,top+1,bz);setOwned(chunk,pos,BRIDGE_STONE,false);}
-        }
-        if(atTower&&onDeck){
-            // crossbeam over the road at tower
-            int top=Math.min(maxY,deckY+towerH);
-            if(top<=maxY){pos.set(bx,top,bz);setOwned(chunk,pos,BRIDGE_TOWER,false);}
-            if(deckBase>sy){pos.set(bx,deckBase,bz);setOwned(chunk,pos,BRIDGE_TOWER,false);}
-        }
-        if(!atEdge&&!outer)return;
-        double np=pp[0];
-        for(double p:pp)if(Math.abs(along-p)<Math.abs(along-np))np=p;
-        double mcr=totalLen/(pp.length+1);
-        double t=Math.min(1.0,Math.abs(along-np)/Math.max(1,mcr));
-        int cableY=Math.max(deckY+1,Math.min(deckY+towerH,deckY+(int)Math.round((1.0-t)*(towerH-1))+1));
-        if(cableY<=maxY){pos.set(bx,cableY,bz);setOwned(chunk,pos,BRIDGE_CABLE,false);}
-        if(((int)along)%2==0)
-            for(int hy=deckY+1;hy<cableY;hy++){
-                if(hy>maxY)break;
-                pos.set(bx,hy,bz);
-                if(chunk.getBlockState(pos).isAir())
-                    setOwned(chunk,pos,BRIDGE_CABLE,false);}
-    }
-
-    private void placeBridgeViaduct(ChunkAccess chunk,BlockPos.MutableBlockPos pos,int bx,int bz,int sy,int deckY,int deckBase,double dist,double hw,double totalLen,double dfn,int maxRise,int deckRise,int maxY,OsmStructureIndex.OsmStructure s,double lat,double lon,List<OsmStructureIndex.OsmStructure> roads,List<OsmStructureIndex.OsmStructure> railways,int pillarSpacing){
-        double spanLen=Math.max(10,pillarSpacing);
-        if(dist<=hw){
-            if(deckBase>sy&&deckBase<=maxY){pos.set(bx,deckBase,bz);setOwned(chunk,pos,BRIDGE_STONE,false);}
-            placeDeckSurface(chunk,pos,bx,bz,deckY,maxY,s,dist,hw);
-            clearAboveDeck(chunk,pos,bx,bz,deckY,maxY,s.isRailBridge,5);
-            fillRampSolid(chunk,pos,bx,bz,sy,deckBase,deckRise,maxRise);
-        }else if(dist<=hw+1.5)
-            placeStandardRailing(chunk,pos,bx,bz,sy,deckY,deckBase,maxY,deckRise,STONE_WALL,BRIDGE_STONE);
-        if(deckRise!=maxRise||deckBase<=sy||dist>hw+1.2)return;
-        double along=distAlongLine(lat,lon,s,true);
-        double pis=along%spanLen;
-        boolean pier=pis<2.0;
-        if(pier){
-            placeBeamPier(chunk,pos,bx,bz,sy,deckBase,maxY,dist,hw,totalLen,deckRise,maxRise,s,lat,lon,roads,railways,Math.max(4,(int)spanLen));
-            return;
-        }
-        if(dist>hw)return;
-        boolean atSide=Math.abs(dist-hw)<1.5;
-        if(!atSide)return;
-        double t=Math.sin(((pis-2.0)/Math.max(1,spanLen-4.0))*Math.PI);
-        int ar=(int)Math.round(t*Math.min(4,deckBase-sy));
-        for(int ay=0;ay<ar;ay++){
-            int aY=deckBase-1-ay;
-            if(aY<sy||aY>maxY)continue;
-            pos.set(bx,aY,bz);
-            if(isWaterOrAir(chunk.getBlockState(pos)))
-                setOwned(chunk,pos,BRIDGE_ARCH,false);}
-    }
-
-    private void placeBridgePedestrian(ChunkAccess chunk,BlockPos.MutableBlockPos pos,int bx,int bz,int sy,int deckY,int deckBase,double dist,double hw,double totalLen,double dfn,int maxRise,int deckRise,int maxY,OsmStructureIndex.OsmStructure s,double lat,double lon){
-        double phw=Math.max(hw,1.5);
-        if(dist>phw+0.6)return;
-        if(dist<=phw){
-            if(deckBase>sy&&deckBase<=maxY){pos.set(bx,deckBase,bz);setOwned(chunk,pos,BRIDGE_WOOD,false);}
-            if(deckY<=maxY){pos.set(bx,deckY,bz);setOwned(chunk,pos,BRIDGE_WOOD,false);}
-            clearAboveDeck(chunk,pos,bx,bz,deckY,maxY,false,3);
-            fillRampSolid(chunk,pos,bx,bz,sy,deckBase,deckRise,maxRise);
-            if(deckRise==maxRise&&Math.abs(dist-phw)<0.8){
-                double along=distAlongLine(lat,lon,s,true);
-                if((int)along%4<1){
-                    int foot=pillarFootingY(chunk,pos,bx,bz,sy);
-                    for(int y=foot;y<deckBase;y++){
-                        pos.set(bx,y,bz);
-                        if(isWaterOrAir(chunk.getBlockState(pos)))
-                            setOwned(chunk,pos,OAK_LOG,false);}}}
-        }else{
-            if(deckRise>=2){
-                if(deckY<=maxY){pos.set(bx,deckY,bz);setOwned(chunk,pos,BRIDGE_WOOD,false);}
-                if(deckY+1<=maxY){pos.set(bx,deckY+1,bz);setOwned(chunk,pos,OAK_FENCE,false);}}}
-    }
-
-    private void placeBridgeRope(ChunkAccess chunk,BlockPos.MutableBlockPos pos,int bx,int bz,int sy,int deckY,int deckBase,double dist,double hw,double totalLen,double dfn,int maxRise,int deckRise,int maxY,OsmStructureIndex.OsmStructure s,double lat,double lon){
-        double rhw=Math.max(hw,1.0);
-        if(dist>rhw+0.6)return;
-        int sagOff=0;
-        if(deckRise==maxRise&&totalLen>0){
-            double along=distAlongLine(lat,lon,s,true);
-            sagOff=-(int)Math.round(Math.sin((along/totalLen)*Math.PI)*2.0);}
-        int sdY=Math.max(sy,deckY+sagOff);
-        if(dist<=rhw){
-            if(sdY<=maxY){pos.set(bx,sdY,bz);setOwned(chunk,pos,BRIDGE_WOOD,false);}
-            clearAboveDeck(chunk,pos,bx,bz,sdY,maxY,false,3);
-            if(deckRise==maxRise){
-                double along=distAlongLine(lat,lon,s,true);
-                if((along<3.0||along>totalLen-3.0)&&dist<0.8)
-                    for(int ty=1;ty<=3;ty++){
-                        int tY=sdY+ty;if(tY>maxY)break;
-                        pos.set(bx,tY,bz);setOwned(chunk,pos,OAK_LOG,false);}}
-        }else{
-            if(sdY<=maxY){pos.set(bx,sdY,bz);setOwned(chunk,pos,BRIDGE_WOOD,false);}
-            if(sdY+1<=maxY){pos.set(bx,sdY+1,bz);setOwned(chunk,pos,BRIDGE_ROPE,false);}}
-    }
-
-    private void placeBridgeAqueduct(ChunkAccess chunk,BlockPos.MutableBlockPos pos,int bx,int bz,int sy,int deckY,int deckBase,double dist,double hw,double totalLen,double dfn,int maxRise,int deckRise,int maxY,OsmStructureIndex.OsmStructure s,double lat,double lon,int pillarSpacing){
-        if(dist>hw+1.0)return;
-        if(dist<=hw){
-            if(deckBase>sy&&deckBase<=maxY){pos.set(bx,deckBase,bz);setOwned(chunk,pos,BRIDGE_STONE,false);}
-            if(deckY<=maxY){pos.set(bx,deckY,bz);setOwned(chunk,pos,BRIDGE_STONE,false);}
-            if(deckY+1<=maxY){
-                pos.set(bx,deckY+1,bz);
-                if(dist<hw*0.6)setOwned(chunk,pos,BRIDGE_WATER,false);
-                else if(Math.abs(dist-hw)<0.5)setOwned(chunk,pos,BRIDGE_STONE,false);}
-            clearAboveDeck(chunk,pos,bx,bz,deckY+1,maxY,false,2);
-            fillRampSolid(chunk,pos,bx,bz,sy,deckBase,deckRise,maxRise);
-            placeBeamPier(chunk,pos,bx,bz,sy,deckBase,maxY,dist,hw,totalLen,deckRise,maxRise,s,lat,lon,List.of(),List.of(),pillarSpacing);
-        }else{
-            if(deckRise>=2){
-                if(deckY<=maxY){pos.set(bx,deckY,bz);setOwned(chunk,pos,BRIDGE_STONE,false);}
-                if(deckY+1<=maxY){pos.set(bx,deckY+1,bz);setOwned(chunk,pos,STONE_WALL,false);}}}
-    }
-
-    private void placeBridgeMovable(ChunkAccess chunk,BlockPos.MutableBlockPos pos,int bx,int bz,int sy,int deckY,int deckBase,double dist,double hw,double totalLen,double dfn,int maxRise,int deckRise,int maxY,OsmStructureIndex.OsmStructure s,double lat,double lon,List<OsmStructureIndex.OsmStructure> roads,List<OsmStructureIndex.OsmStructure> railways,int towerH){
-        boolean onDeck=dist<=hw;
-        boolean outer=Math.abs(dist-(hw+2.0))<1.2;
-        boolean atEdge=Math.abs(dist-hw)<1.2;
-        if(onDeck){
-            if(deckBase>sy&&deckBase<=maxY){pos.set(bx,deckBase,bz);setOwned(chunk,pos,BRIDGE_DECK,false);}
-            double along=distAlongLine(lat,lon,s,true);
-            boolean isCentre=along>totalLen*0.35&&along<totalLen*0.65;
-            if(deckY<=maxY){pos.set(bx,deckY,bz);setOwned(chunk,pos,isCentre?YELLOW_CONCRETE:roadSurf(s.subType,s.surface),false);}
-            int mH=Math.min(towerH,10);
-            clearAboveDeck(chunk,pos,bx,bz,deckY,maxY,s.isRailBridge,mH);
-            fillRampSolid(chunk,pos,bx,bz,sy,deckBase,deckRise,maxRise);
-            if(deckRise==maxRise&&isCentre&&dist<hw*0.3)
-                for(int ty=1;ty<=3;ty++){
-                    int tY=deckY+ty;if(tY>maxY)break;
-                    pos.set(bx,tY,bz);setOwned(chunk,pos,GRAY_CONCRETE,false);}
-        }else if(dist<=hw+1.5)
-            placeStandardRailing(chunk,pos,bx,bz,sy,deckY,deckBase,maxY,deckRise,BRIDGE_RAILING,BRIDGE_DECK);
-        if(deckRise!=maxRise)return;
-        double along=distAlongLine(lat,lon,s,true);
-        boolean nT1=Math.abs(along-totalLen*0.33)<4.0,nT2=Math.abs(along-totalLen*0.67)<4.0;
-        int mH=Math.min(towerH,10);
-        // lift towers outside the roadway
-        if((nT1||nT2)&&outer){
-            int foot=pillarFootingY(chunk,pos,bx,bz,sy);
-            int top=Math.min(maxY,deckY+mH);
-            for(int y=foot;y<=top;y++){
-                pos.set(bx,y,bz);setOwned(chunk,pos,BRIDGE_STONE,false);}
-            for(int arm=mH-1;arm<=mH;arm++){
-                int aY=deckY+arm;if(aY>maxY)break;
-                pos.set(bx,aY,bz);setOwned(chunk,pos,BRIDGE_TRUSS,false);}
-        }
-        if((nT1||nT2)&&onDeck){
-            int top=Math.min(maxY,deckY+mH);
-            if(top<=maxY){pos.set(bx,top,bz);setOwned(chunk,pos,BRIDGE_STONE,false);}
-        }
-    }
-
-    private void placeBridgeBoardwalk(ChunkAccess chunk,BlockPos.MutableBlockPos pos,int bx,int bz,int sy,int deckY,int deckBase,double dist,double hw,double totalLen,double dfn,int maxRise,int deckRise,int maxY,OsmStructureIndex.OsmStructure s,double lat,double lon){
-        double bwHw=Math.max(hw,1.5);
-        if(dist>bwHw+0.3)return;
-        int bwDY=sy+1;if(bwDY>maxY)return;
-        if(dist<=bwHw){
-            pos.set(bx,bwDY,bz);setOwned(chunk,pos,BRIDGE_WOOD,false);
-            clearAboveDeck(chunk,pos,bx,bz,bwDY,maxY,false,3);
-            double along=distAlongLine(lat,lon,s,true);
-            if((int)along%4==0&&Math.abs(dist-bwHw)<0.8){
-                int foot=pillarFootingY(chunk,pos,bx,bz,sy);
-                for(int y=foot;y<bwDY;y++){
+            OsmBridgeBuilder.Chunk bridges,
+            int bx,int bz,int groundY,int room){
+        // the water may stand on a bed far below the height of the map
+        int top=groundY,maxY=chunk.getMaxBuildHeight()-2;
+        for(int y=groundY+1;y<=Math.min(maxY,groundY+60);y++){
+            pos.set(bx,y,bz);
+            if(!isWaterBlock(chunk.getBlockState(pos)))break;
+            top=y;}
+        boolean water=top>groundY;
+        bridges.place(bx&15,bz&15,water?top:groundY,groundY,water,room,
+            new OsmBridgeBuilder.Column(){
+                @Override public void set(int y,BlockState st,
+                        OsmStructureIndex.OsmStructure owner){
+                    activeStructure.set(owner);
                     pos.set(bx,y,bz);
-                    if(isWaterOrAir(chunk.getBlockState(pos)))
-                        setOwned(chunk,pos,OAK_LOG,false);}}
-        }
-    }
+                    setOwned(chunk,pos,st,false);}
+                @Override public BlockState get(int y){
+                    pos.set(bx,y,bz);
+                    return chunk.getBlockState(pos);}
+                @Override public int minY(){
+                    return chunk.getMinBuildHeight();}
+                @Override public int maxY(){
+                    return chunk.getMaxBuildHeight()-2;}});}
 
-    private void placeBridgeCantilever(ChunkAccess chunk,BlockPos.MutableBlockPos pos,int bx,int bz,int sy,int deckY,int deckBase,double dist,double hw,double totalLen,double dfn,int maxRise,int deckRise,int maxY,OsmStructureIndex.OsmStructure s,double lat,double lon,List<OsmStructureIndex.OsmStructure> roads,List<OsmStructureIndex.OsmStructure> railways,int pillarSpacing){
-        boolean onDeck=dist<=hw;
-        boolean outer=Math.abs(dist-(hw+1.8))<1.2;
-        boolean atEdge=Math.abs(dist-hw)<1.2;
-        if(onDeck){
-            if(deckBase>sy&&deckBase<=maxY){pos.set(bx,deckBase,bz);setOwned(chunk,pos,BRIDGE_DECK,false);}
-            placeDeckSurface(chunk,pos,bx,bz,deckY,maxY,s,dist,hw);
-            clearAboveDeck(chunk,pos,bx,bz,deckY,maxY,s.isRailBridge,6);
-            fillRampSolid(chunk,pos,bx,bz,sy,deckBase,deckRise,maxRise);
-        }else if(dist<=hw+2.2)
-            placeStandardRailing(chunk,pos,bx,bz,sy,deckY,deckBase,maxY,deckRise,BRIDGE_RAILING,BRIDGE_DECK);
-        if(deckRise!=maxRise||deckBase<=sy)return;
-        double along=distAlongLine(lat,lon,s,true);
-        double p1=totalLen*0.25,p2=totalLen*0.75;
-        double np=Math.abs(along-p1)<Math.abs(along-p2)?p1:p2;
-        double dtp=Math.abs(along-np);
-        double hs=totalLen*0.25;
-        double taper=1.0-Math.min(1.0,dtp/hs);
-        int sd=(int)Math.round(taper*Math.min(6,deckBase-sy));
-        if(dtp<3.0&&outer){
-            int foot=pillarFootingY(chunk,pos,bx,bz,sy);
-            for(int y=foot;y<=deckBase;y++){
+    /** Ground of a column with the ramp that lies on it. */
+    private int rampY(int bx,int bz,int groundY){
+        OsmBridgeBuilder.Chunk c=activeChunkBridges.get();
+        return c==null?groundY:c.ground(bx&15,bz&15,groundY);}
+
+    /** Tags that say how high a building stands; without them it ends below a bridge. */
+    private static boolean hasOwnHeight(OsmStructureIndex.OsmStructure s){
+        return s.height>0||s.levels>0||s.minHeight>0;}
+
+    /**
+     * A building in a column with a bridge. The deck and the room above it stay free, so a
+     * bridge runs through a gate tower or a station hall; a building without a tagged height
+     * ends below the deck. Returns false where no building fits.
+     */
+    private boolean fitsUnderBridge(OsmStructureIndex.OsmStructure s,int bx,int bz,int groundY){
+        OsmBridgeBuilder.Chunk c=activeChunkBridges.get();
+        if(c==null||hasOwnHeight(s)||isTransportationBuilding(s))return true;
+        return c.underside(bx&15,bz&15)-groundY>=4;}
+
+    /**
+     * Parts of a bridge that the map also draws as buildings: the deck is built already, and a
+     * pier ({@code bridge:support}) is solid stone, not a house with windows.
+     */
+    private boolean placeBridgeBody(ChunkAccess chunk,BlockPos.MutableBlockPos pos,
+            int bx,int bz,int surfaceY,int groundY,int height,
+            OsmStructureIndex.OsmStructure s,double lat,double lon,BuildingStyle style){
+        OsmBridgeBuilder.Chunk c=activeChunkBridges.get();
+        if(c==null||!c.any())return false;
+        if((s.minHeight>=5||s.minHeight>0&&"bridge".equals(s.subType))
+                &&c.showsDeck(lat,lon,groundY+s.minHeightBlocks(),groundY+(int)Math.ceil(s.height)))return true;
+        String support=s.rawTags==null?null:s.rawTags.get("bridge:support");
+        if(support==null||"no".equals(support)||s.minHeight>0)return false;
+        int top=Math.min(chunk.getMaxBuildHeight()-2,Math.min(groundY+height,c.underside(bx&15,bz&15)-1));
+        for(int y=surfaceY+1;y<=top;y++){
+            pos.set(bx,y,bz);
+            setOwned(chunk,pos,y==top?SMOOTH_STONE:STONE_BRICK,false);}
+        return true;}
+
+    private void joinBridge(ChunkAccess chunk,BlockPos.MutableBlockPos pos,
+            int bx,int bz,int groundY,OsmStructureIndex.OsmStructure s){
+        OsmBridgeBuilder.Chunk c=activeChunkBridges.get();
+        if(c==null)return;
+        int under=c.underside(bx&15,bz&15);
+        if(under==Integer.MAX_VALUE)return;
+        if(!hasOwnHeight(s)&&!isTransportationBuilding(s))
+            for(int y=under;y<=chunk.getMaxBuildHeight()-2;y++){
                 pos.set(bx,y,bz);
-                if(isWaterOrAir(chunk.getBlockState(pos)))
-                    setOwned(chunk,pos,BRIDGE_PILLAR,false);}
-        }
-        if(dtp<3.0&&onDeck){
-            pos.set(bx,deckBase,bz);setOwned(chunk,pos,POLISHED_ANDESITE,false);
-        }
-        if(atEdge&&sd>0)
-            for(int dy=0;dy<sd;dy++){
-                int uY=deckBase-1-dy;
-                if(uY<sy||uY>maxY)continue;
-                pos.set(bx,uY,bz);
-                if(isWaterOrAir(chunk.getBlockState(pos)))
-                    setOwned(chunk,pos,BRIDGE_TRUSS,false);}
-    }
+                if(!chunk.getBlockState(pos).isAir())setOwned(chunk,pos,AIR,false);}
+        OsmStructureIndex.OsmStructure owner=activeStructure.get();
+        // a train needs less room than the open sky: the roof of a station hall stays closed
+        placeBridges(chunk,pos,c,bx,bz,groundY,4);
+        activeStructure.set(owner);}
 
-    private void placeBridgeCovered(ChunkAccess chunk,BlockPos.MutableBlockPos pos,int bx,int bz,int sy,int deckY,int deckBase,double dist,double hw,double totalLen,double dfn,int maxRise,int deckRise,int maxY,OsmStructureIndex.OsmStructure s,double lat,double lon,List<OsmStructureIndex.OsmStructure> roads,List<OsmStructureIndex.OsmStructure> railways,int pillarSpacing){
-        if(dist>hw+1.0)return;
-        if(dist<=hw){
-            if(deckBase>sy&&deckBase<=maxY){pos.set(bx,deckBase,bz);setOwned(chunk,pos,BRIDGE_WOOD,false);}
-            if(deckY<=maxY){pos.set(bx,deckY,bz);setOwned(chunk,pos,BRIDGE_WOOD,false);}
-            fillRampSolid(chunk,pos,bx,bz,sy,deckBase,deckRise,maxRise);
-            placeBeamPier(chunk,pos,bx,bz,sy,deckBase,maxY,dist,hw,totalLen,deckRise,maxRise,s,lat,lon,roads,railways,pillarSpacing);
-            if(deckRise==maxRise){
-                boolean isEdge=Math.abs(dist-hw)<1.0;
-                double along=distAlongLine(lat,lon,s,true);
-                int ab=(int)along;
-                if(isEdge){
-                    for(int wy=1;wy<=3;wy++){
-                        int wY=deckY+wy;if(wY>maxY)break;
-                        pos.set(bx,wY,bz);
-                        if(wy==2&&ab%4>=1&&ab%4<=2)setOwned(chunk,pos,AIR,false);
-                        else setOwned(chunk,pos,BRIDGE_WOOD,false);}
-                }else{
-                    for(int wy=1;wy<=4;wy++){
-                        int aY=deckY+wy;if(aY>maxY)break;
-                        pos.set(bx,aY,bz);setOwned(chunk,pos,AIR,false);}
-                }
-                int roofRise=(int)Math.round((1.0-dist/Math.max(0.5,hw))*2);
-                int roofY=deckY+4+roofRise;
-                if(roofY<=maxY){pos.set(bx,roofY,bz);setOwned(chunk,pos,DARK_OAK_PLANKS,false);}
-            }
-        }
-    }
+    /** True where a low deck or its ramp fills the column, so that no street can run there. */
+    private boolean bridgeBlocks(int bx,int bz,int groundY){
+        OsmBridgeBuilder.Chunk c=activeChunkBridges.get();
+        return c!=null&&c.blocks(bx&15,bz&15,groundY);}
 
-    private void placeBridgeLowWaterCrossing(ChunkAccess chunk,BlockPos.MutableBlockPos pos,int bx,int bz,int sy,double dist,double hw,int maxY,OsmStructureIndex.OsmStructure s,double lat,double lon){
-        double lwcHw=Math.max(hw,2.0);
-        if(dist>lwcHw)return;
-        if(sy<=maxY){pos.set(bx,sy,bz);setOwned(chunk,pos,SMOOTH_STONE,false);}
-        for(int cy=1;cy<=2;cy++){
-            if(sy+cy>maxY)break;
-            pos.set(bx,sy+cy,bz);
-            BlockState e=chunk.getBlockState(pos);
-            if(!e.isAir()&&!isWaterBlock(e))setOwned(chunk,pos,AIR,false);}
-    }
+    /** Nothing grows or stands inside a low deck, and no lawn covers a ramp. */
+    private boolean coveredByBridge(OsmStructureIndex.OsmStructure s,int bx,int bz,int groundY){
+        OsmBridgeBuilder.Chunk c=activeChunkBridges.get();
+        if(c==null||!c.any())return false;
+        return switch(s.type){
+            case GARDEN,PARK,FARMLAND,FOREST,MEADOW,PARKING,SAND,ROCK,APRON,RUNWAY,TREE,TREE_ROW,
+                 POOL,PLATFORM,WALL,FENCE,BARRIER,HEDGE,STREET_LAMP,NODE_FEATURE,TOWER,PYLON->
+                c.blocks(bx&15,bz&15,groundY)||c.onRamp(bx&15,bz&15)
+                    &&s.type!=OsmStructureIndex.StructureType.STREET_LAMP
+                    &&s.type!=OsmStructureIndex.StructureType.NODE_FEATURE;
+            default->false;};}
 
-    private void placeBridgeTrestle(ChunkAccess chunk,BlockPos.MutableBlockPos pos,int bx,int bz,int sy,int deckY,int deckBase,double dist,double hw,double totalLen,double dfn,int maxRise,int deckRise,int maxY,OsmStructureIndex.OsmStructure s,double lat,double lon,List<OsmStructureIndex.OsmStructure> roads,List<OsmStructureIndex.OsmStructure> railways,int pillarSpacing){
-        if(dist<=hw){
-            if(deckBase>sy&&deckBase<=maxY){pos.set(bx,deckBase,bz);setOwned(chunk,pos,BRIDGE_WOOD,false);}
-            placeDeckSurface(chunk,pos,bx,bz,deckY,maxY,s,dist,hw);
-            clearAboveDeck(chunk,pos,bx,bz,deckY,maxY,s.isRailBridge,4);
-            fillRampSolid(chunk,pos,bx,bz,sy,deckBase,deckRise,maxRise);
-            if(deckRise==maxRise&&deckBase>sy){
-                double along=distAlongLine(lat,lon,s,true);
-                int bs2=Math.max(5,pillarSpacing/3);
-                double pis=along%bs2;
-                if(pis<1.5){
-                    boolean post=Math.abs(dist-hw)<1.0||dist<0.8;
-                    if(post){
-                        int foot=pillarFootingY(chunk,pos,bx,bz,sy);
-                        for(int y=foot;y<deckBase;y++){
-                            pos.set(bx,y,bz);
-                            if(isWaterOrAir(chunk.getBlockState(pos)))
-                                setOwned(chunk,pos,OAK_LOG,false);}}
-                    pos.set(bx,deckBase,bz);setOwned(chunk,pos,STRIPPED_OAK_LOG,false);
-                }
-            }
-        }else if(dist<=hw+1.5)
-            placeStandardRailing(chunk,pos,bx,bz,sy,deckY,deckBase,maxY,deckRise,OAK_FENCE,BRIDGE_WOOD);
-    }
-
-    private void placeBridgeFloating(ChunkAccess chunk,BlockPos.MutableBlockPos pos,int bx,int bz,int sy,double dist,double hw,double totalLen,double dfn,int maxY,OsmStructureIndex.OsmStructure s,double lat,double lon){
-        double fhw=Math.max(hw,2.0);
-        if(dist>fhw+0.5)return;
-        if(dist<=fhw){
-            if(sy<=maxY){pos.set(bx,sy,bz);setOwned(chunk,pos,BRIDGE_WOOD,false);}
-            double along=distAlongLine(lat,lon,s,true);
-            if(((int)along)%5==0&&dist<fhw-0.5&&sy-1>=chunk.getMinBuildHeight()){
-                pos.set(bx,sy-1,bz);
-                if(isWaterBlock(chunk.getBlockState(pos))||chunk.getBlockState(pos).isAir())
-                    setOwned(chunk,pos,BRIDGE_PONTOON,false);}
-            clearAboveDeck(chunk,pos,bx,bz,sy,maxY,false,3);
-        }else{
-            if(sy<=maxY){pos.set(bx,sy,bz);setOwned(chunk,pos,BRIDGE_WOOD,false);}
-            if(sy+1<=maxY){pos.set(bx,sy+1,bz);setOwned(chunk,pos,BRIDGE_ROPE,false);}}
-    }
-
-    private void placeBridgeSimpleSuspension(ChunkAccess chunk,BlockPos.MutableBlockPos pos,int bx,int bz,int sy,int deckY,int deckBase,double dist,double hw,double totalLen,double dfn,int maxRise,int deckRise,int maxY,OsmStructureIndex.OsmStructure s,double lat,double lon,int towerH){
-        double rhw=Math.max(hw,1.5);
-        if(dist>rhw+0.6)return;
-        double along=distAlongLine(lat,lon,s,true);
-        int sagOff=0;
-        if(totalLen>0)
-            sagOff=-(int)Math.round(Math.sin((along/totalLen)*Math.PI)*Math.min(4,towerH/4));
-        int sdY=Math.max(sy,deckY+sagOff);
-        if(dist<=rhw){
-            if(sdY<=maxY){pos.set(bx,sdY,bz);setOwned(chunk,pos,BRIDGE_WOOD,false);}
-            clearAboveDeck(chunk,pos,bx,bz,sdY,maxY,false,4);
-            // end posts only, on the edges
-            if((along<4.0||along>totalLen-4.0)&&Math.abs(dist-rhw)<0.8){
-                int pH=Math.min(6,towerH/3);
-                for(int ty=1;ty<=pH;ty++){
-                    int tY=sdY+ty;if(tY>maxY)break;
-                    pos.set(bx,tY,bz);setOwned(chunk,pos,OAK_LOG,false);}}
-            if(Math.abs(dist-rhw)<0.6){
-                int rY=sdY+2;
-                if(rY<=maxY){pos.set(bx,rY,bz);setOwned(chunk,pos,BRIDGE_ROPE,false);}}
-        }else{
-            if(sdY<=maxY){pos.set(bx,sdY,bz);setOwned(chunk,pos,BRIDGE_WOOD,false);}
-            if(sdY+1<=maxY){pos.set(bx,sdY+1,bz);setOwned(chunk,pos,BRIDGE_ROPE,false);}}
-    }
-
-    private void placeBridgeHumpback(ChunkAccess chunk,BlockPos.MutableBlockPos pos,int bx,int bz,int sy,int deckY,int deckBase,double dist,double hw,double totalLen,double dfn,int maxRise,int deckRise,int maxY,OsmStructureIndex.OsmStructure s,double lat,double lon,List<OsmStructureIndex.OsmStructure> roads,List<OsmStructureIndex.OsmStructure> railways,int pillarSpacing){
-        if(dist>hw+1.5)return;
-        double along=distAlongLine(lat,lon,s,true);
-        double af=Math.sin((along/Math.max(1,totalLen))*Math.PI);
-        int ar=(int)Math.round(af*Math.min(6,maxRise+2));
-        int hdY=sy+ar;if(hdY>maxY)return;
-        if(dist<=hw){
-            pos.set(bx,hdY,bz);setOwned(chunk,pos,BRIDGE_STONE,false);
-            boolean atSide=Math.abs(dist-hw)<1.2;
-            for(int fy=sy;fy<hdY;fy++){
-                if(fy>maxY)break;
-                pos.set(bx,fy,bz);
-                BlockState e=chunk.getBlockState(pos);
-                if(isWaterOrAir(e)){
-                    double ff=1.0-af;
-                    if(atSide&&fy<sy+(int)(ff*(hdY-sy))+1)
-                        setOwned(chunk,pos,BRIDGE_ARCH,false);}}
-            clearAboveDeck(chunk,pos,bx,bz,hdY,maxY,s.isRailBridge,3);
-        }else{
-            if(hdY<=maxY){pos.set(bx,hdY,bz);setOwned(chunk,pos,BRIDGE_STONE,false);}
-            if(hdY+1<=maxY){pos.set(bx,hdY+1,bz);setOwned(chunk,pos,STONE_WALL,false);}}
-    }
-
-    private void placeBridgeClapper(ChunkAccess chunk,BlockPos.MutableBlockPos pos,int bx,int bz,int sy,int deckY,int deckBase,double dist,double hw,double totalLen,double dfn,int maxRise,int deckRise,int maxY,OsmStructureIndex.OsmStructure s,double lat,double lon){
-        double chw=Math.max(hw,2.0);
-        if(dist>chw+0.3)return;
-        if(dist<=chw){
-            if(deckBase>sy&&deckBase<=maxY){pos.set(bx,deckBase,bz);setOwned(chunk,pos,SMOOTH_STONE,false);}
-            if(deckY<=maxY){pos.set(bx,deckY,bz);setOwned(chunk,pos,SMOOTH_STONE,false);}
-            clearAboveDeck(chunk,pos,bx,bz,deckY,maxY,false,3);
-            fillRampSolid(chunk,pos,bx,bz,sy,deckBase,deckRise,maxRise);
-            if(deckRise==maxRise&&deckBase>sy){
-                double along=distAlongLine(lat,lon,s,true);
-                if((int)along%5==0&&Math.abs(dist-chw)<1.0){
-                    int foot=pillarFootingY(chunk,pos,bx,bz,sy);
-                    for(int y=foot;y<deckBase;y++){
-                        pos.set(bx,y,bz);
-                        if(isWaterOrAir(chunk.getBlockState(pos)))
-                            setOwned(chunk,pos,COBBLESTONE,false);}
-                    pos.set(bx,deckBase,bz);setOwned(chunk,pos,SMOOTH_STONE,false);}
-            }
-        }
-    }
-
-    // ================================================================
-    // BRIDGE INFLUENCE
-    // ================================================================
-
-    private enum BridgeInfluence{NONE,OWN_WAY,RAMP,UNDER}
-
-    private BridgeInfluence getBridgeInfluence(
-            OsmStructureIndex.OsmStructure bridge,
-            double lat,double lon,long wayOsmId,
-            double roadWidthScale){
-        double bHw=roadHW(
-            bridge.subType!=null
-            ?bridge.subType:"secondary",
-            bridge.lanes)*roadWidthScale;
-        if(bridge.distanceToLine(lat,lon)>bHw+1.5)
-            return BridgeInfluence.NONE;
-        double totalLen=bridgeTotalLength(bridge);
-        double dfn=Math.min(
-            distAlongLine(lat,lon,bridge,true),
-            distAlongLine(lat,lon,bridge,false));
-        int maxRise=OsmLayerRules
-            .effectiveBridgeLayer(bridge.layer)
-            *BRIDGE_HEIGHT;
-        int deckRise=computeDeckRise(
-            dfn,totalLen,maxRise);
-        if(deckRise==0)return BridgeInfluence.NONE;
-        if(bridge.osmId!=0&&wayOsmId!=0
-                &&bridge.osmId==wayOsmId)
-            return BridgeInfluence.OWN_WAY;
-        if(deckRise<maxRise)
-            return BridgeInfluence.RAMP;
-        return BridgeInfluence.UNDER;}
+    /** Half a step on a street that climbs to a bridge. */
+    private void placeRampLip(ChunkAccess chunk,
+            BlockPos.MutableBlockPos pos,int bx,int bz,int sy){
+        OsmBridgeBuilder.Chunk c=activeChunkBridges.get();
+        if(c==null||!c.halfStep(bx&15,bz&15))return;
+        pos.set(bx,sy,bz);
+        BlockState st=chunk.getBlockState(pos);
+        if(st.isAir())return;
+        pos.set(bx,sy+1,bz);
+        if(chunk.getBlockState(pos).isAir())
+            setOwned(chunk,pos,OsmBridgeBuilder.slabOf(st),false);}
 
     // ================================================================
     // BLOCK CLASSIFICATION
@@ -4426,7 +2803,7 @@ public boolean generateStructuresFromList(
             activeChunkBuildings.get();
         if(blds==null||blds.isEmpty())return false;
         for(OsmStructureIndex.OsmStructure b:blds)
-            if(b.containsPoint(lat,lon))
+            if(!b.underground&&b.containsPoint(lat,lon))
                 return true;
         return false;}
 
@@ -4441,7 +2818,7 @@ public boolean generateStructuresFromList(
         if (blds == null || blds.isEmpty()) return false;
         boolean any = false;
         for (OsmStructureIndex.OsmStructure b : blds) {
-            if (!b.containsPoint(lat, lon)) continue;
+            if (b.underground || !b.containsPoint(lat, lon)) continue;
             any = true;
             if (!isTransportationBuilding(b) && !"roof".equalsIgnoreCase(b.subType)) {
                 return false;
@@ -4511,20 +2888,6 @@ public boolean generateStructuresFromList(
                 s.nodes[i+1].lat,s.nodes[i+1].lon);
         return total;}
 
-    private int computeDeckRise(double distFromNearest,
-            double totalLength,int maxRise){
-        if(totalLength<=10.0)return 0;
-        double rampLengthM=Math.min(
-            totalLength*0.3,35.0);
-        double segM=rampLengthM/maxRise;
-        if(distFromNearest>=rampLengthM)return maxRise;
-        return Math.max(0,Math.min(maxRise-1,
-            (int)(distFromNearest/segM)));}
-
-    // ================================================================
-    // ROAD / RAILWAY / TUNNEL / PASSAGE
-    // ================================================================
-
     /**
      * Carves a ground-level vaulted archway through a building for
      * {@code tunnel=building_passage} / {@code covered=yes}.
@@ -4580,8 +2943,8 @@ public boolean generateStructuresFromList(
         double eNeg=tdf.getElevationInterpolated(
             lat-nLat,lon-nLon);
         boolean upslopePositive=ePos>=eNeg;
-        SurfaceCovers.placeAvalancheGalleryOverlay(
-            osmColumnWriter(chunk,pos,bx,bz),
+        TunnelGeometry.placeAvalancheGalleryOverlay(
+            osmTunnelWriter(chunk,pos,bx,bz),
             dist,signedDist,innerHW,axial,sy,
             upslopePositive,isRail);}
 
@@ -4611,7 +2974,8 @@ public boolean generateStructuresFromList(
         double bestSwDist=Double.MAX_VALUE;
 
         for(OsmStructureIndex.OsmStructure r:roads){
-            if(r.indoorUpperLevel
+            if(r.tunnel||r.underground
+                    ||r.indoorUpperLevel
                     ||isStepsWay(r))continue;
             if(buildingAbove&&!r.buildingPassage)continue;
             boolean isFoot=r.type==OsmStructureIndex
@@ -4654,20 +3018,14 @@ public boolean generateStructuresFromList(
 
         if(best!=null){
             activeStructure.set(best);
-            for(OsmStructureIndex.OsmStructure bridge:
-                    bridges){
-                BridgeInfluence inf=getBridgeInfluence(
-                    bridge,lat,lon,best.osmId,
-                    config.roadWidthScale);
-                switch(inf){
-                    case OWN_WAY,RAMP->{return;}
-                    case UNDER,NONE->{}}}
+            if(bridgeBlocks(bx,bz,sy))return;
             if(best.type==OsmStructureIndex
                     .StructureType.FOOTWAY
                 ||best.type==OsmStructureIndex
                     .StructureType.CYCLEWAY){
                 placeFootway(chunk,pos,bx,bz,sy,
                     best,bridges,lat,lon);
+                placeRampLip(chunk,pos,bx,bz,sy);
                 return;}
             double hw=roadHWFor(best)
                 *config.roadWidthScale;
@@ -4696,7 +3054,8 @@ public boolean generateStructuresFromList(
                     else if(Math.abs(bestDist-hw)<0.4){
                         pos.set(bx,sy,bz);
                         setOwned(chunk, pos,
-                            ROAD_MARKING_WHITE,false);}}}
+                            ROAD_MARKING_WHITE,false);}}
+                placeRampLip(chunk,pos,bx,bz,sy);}
             applyAvalancheGalleryIfNeeded(
                 chunk,pos,bx,bz,sy,best,
                 lat,lon,hw,false);
@@ -4704,20 +3063,11 @@ public boolean generateStructuresFromList(
 
         if(bestSw!=null){
             activeStructure.set(bestSw);
-            boolean underBridge=false;
-            for(OsmStructureIndex.OsmStructure bridge:
-                    bridges){
-                BridgeInfluence inf=getBridgeInfluence(
-                    bridge,lat,lon,bestSw.osmId,
-                    config.roadWidthScale);
-                switch(inf){
-                    case OWN_WAY,RAMP->{return;}
-                    case UNDER->underBridge=true;
-                    case NONE->{}}}
-            if(!underBridge){
-                pos.set(bx,sy,bz);
-                setOwned(chunk, pos,SIDEWALK,false);
-                clearSafe(chunk,pos,bx,bz,sy,1);}}}
+            if(bridgeBlocks(bx,bz,sy))return;
+            pos.set(bx,sy,bz);
+            setOwned(chunk, pos,SIDEWALK,false);
+            clearSafe(chunk,pos,bx,bz,sy,1);
+            placeRampLip(chunk,pos,bx,bz,sy);}}
 
     private void placeRailway(ChunkAccess chunk,
             BlockPos.MutableBlockPos pos,
@@ -4725,10 +3075,17 @@ public boolean generateStructuresFromList(
             OsmStructureIndex.OsmStructure s,
             List<OsmStructureIndex.OsmStructure> bridges,
             List<OsmStructureIndex.OsmStructure>
+                allBuriedTunnels,
+            List<OsmStructureIndex.OsmStructure>
                 surfaceWays,
             boolean waterAbove,
             double lat,double lon){
         if(s.indoorUpperLevel)return;
+        if(s.tunnel||s.underground){
+            placeUnifiedTunnel(chunk,pos,bx,bz,sy,
+                waterAbove,s,lat,lon,
+                allBuriedTunnels,surfaceWays);
+            return;}
         double limit=s.tunnelShape
             ==TunnelShape.AVALANCHE_GALLERY?3.6:2.5;
         double dist=s.distanceToLine(lat,lon);
@@ -4740,14 +3097,7 @@ public boolean generateStructuresFromList(
                     :(isInsideAboveGroundBuilding(lat,lon)
                         ||hasBuildingAbove(chunk,pos,bx,bz,sy))))
             return;
-        for(OsmStructureIndex.OsmStructure bridge:
-                bridges){
-            BridgeInfluence inf=getBridgeInfluence(
-                bridge,lat,lon,s.osmId,
-                config.roadWidthScale);
-            switch(inf){
-                case OWN_WAY,RAMP->{return;}
-                default->{}}}
+        if(bridgeBlocks(bx,bz,sy))return;
         if(dist<=2.5){
             pos.set(bx,sy,bz);
             setOwned(chunk, pos,ROAD_GRAVEL,false);
@@ -4762,21 +3112,36 @@ public boolean generateStructuresFromList(
                     pos.set(bx,sy+dy,bz);
                     if(!chunk.getBlockState(pos).isAir())
                         setOwned(chunk,pos,AIR,false);}}
-            if(dist<0.8){
+            BlockState rail=dist<1.6
+                ?bridgeBuilder().rail(s,bx,bz,sy,
+                    activeChunkBridges.get()):null;
+            if(rail!=null){
                 pos.set(bx,sy+1,bz);
-                setOwned(chunk, pos,RAIL,false);}
+                setOwned(chunk, pos,rail,false);}
             else if(!s.buildingPassage)
                 clearSafe(chunk,pos,bx,bz,sy,1);}
         applyAvalancheGalleryIfNeeded(
             chunk,pos,bx,bz,sy,s,lat,lon,2.5,true);}
 
-    // ── BUILDING STAIR PLAN CACHE ─────────────────────────────────────────
+    // ── UNIFIED 3D TUNNEL, SUBWAY & PORTAL ENGINE ─────────────
+
+    private final java.util.concurrent.ConcurrentHashMap<Long,double[]>
+        tunnelChordCache =
+            new java.util.concurrent.ConcurrentHashMap<>();
     private static final int[] NO_BUILDING_STAIR_PLAN = new int[]{Integer.MIN_VALUE};
     private final java.util.concurrent.ConcurrentHashMap<Long, int[]> buildingStairPlanCache =
         new java.util.concurrent.ConcurrentHashMap<>();
     private final java.util.concurrent.ConcurrentHashMap<Long, int[]> buildingPlanYCache =
         new java.util.concurrent.ConcurrentHashMap<>();
 
+    record SubwayStairPlan(
+            OsmStructureIndex.OsmStructure tBot,
+            OsmStructureIndex.OsmStructure tTop,
+            int lowOff,
+            int highOff,
+            boolean startIsBot) {}
+    private final java.util.concurrent.ConcurrentHashMap<Long, SubwayStairPlan> subwayStairPlanCache =
+        new java.util.concurrent.ConcurrentHashMap<>();
 
     /** Chunk-invariant cache key even for Microsoft/VIDA/Overture structures where osmId == 0L. */
     private static long structureCacheKey(OsmStructureIndex.OsmStructure s) {
@@ -4790,14 +3155,59 @@ public boolean generateStructuresFromList(
         h = (h ^ (s.nodes != null ? s.nodes.length : 0)) * 0x100000001b3L;
         return h == 0L ? -1L : h;
     }
+    private final Set<Long> tunnelShapeLogged =
+        java.util.concurrent.ConcurrentHashMap.newKeySet();
+    private final ThreadLocal<BitSet> activeColumnCarvedBore =
+        new ThreadLocal<>();
 
+    private int tunnelSortPriority(
+            OsmStructureIndex.OsmStructure s){
+        if(s.tunnelShape==TunnelShape.SUBWAY_STAIRS){
+            double[] lb=OsmLayerRules.levelBoundsForDepth(s.layer,s.levelTag);
+            int lowOff=(lb!=null&&lb[0]<0.0)
+                ?undergroundLevelFloorOffset(lb[0])
+                :(TunnelGeometry.BASE_DEPTH
+                    +(OsmLayerRules.effectiveTunnelLevel(s.layer,s.levelTag)-1)
+                        *TunnelGeometry.LEVEL_STRIDE
+                    +TunnelGeometry.BORE_HEIGHT_COMPACT);
+            // Deeper stairs/escalators establish their carved headroom shafts first
+            return 1000+Math.max(0,200-lowOff);
+        }
+        int depth=tunnelCrownDepthBlocks(s);
+        int typeRank=switch(s.type){
+            case CANAL_TUNNEL -> 0;
+            case RAILWAY      -> 1;
+            case ROAD         -> 2;
+            case CYCLEWAY     -> 3;
+            case FOOTWAY      -> 4;
+            default           -> 5;
+        };
+        return depth*10+typeRank;}
 
+    private List<OsmStructureIndex.OsmStructure>
+            buildOrderedBuriedTunnels(
+                List<OsmStructureIndex.OsmStructure> roadTunnels,
+                List<OsmStructureIndex.OsmStructure> railTunnels,
+                List<OsmStructureIndex.OsmStructure> canalTunnels){
+        List<OsmStructureIndex.OsmStructure> out=
+            new ArrayList<>();
+        if(config.roads&&roadTunnels!=null)
+            out.addAll(roadTunnels);
+        if(config.railways&&railTunnels!=null)
+            out.addAll(railTunnels);
+        if(canalTunnels!=null)
+            out.addAll(canalTunnels);
+        if(out.size()>1){
+            out.sort(Comparator
+                .comparingInt(this::tunnelSortPriority)
+                .thenComparingLong(a->a.osmId));}
+        return out;}
 
-    private SurfaceCovers.ColumnWriter osmColumnWriter(
+    private TunnelGeometry.ColumnWriter osmTunnelWriter(
             ChunkAccess chunk,
             BlockPos.MutableBlockPos pos,
             int bx,int bz){
-        return new SurfaceCovers.ColumnWriter(){
+        return new TunnelGeometry.ColumnWriter(){
             @Override public void set(int y,BlockState st){
                 pos.set(bx,y,bz);
                 setOwned(chunk,pos,st,false);}
@@ -4807,25 +3217,387 @@ public boolean generateStructuresFromList(
             @Override public int minY(){
                 return chunk.getMinBuildHeight();}
             @Override public int maxY(){
-                return chunk.getMaxBuildHeight();}};
+                return chunk.getMaxBuildHeight();}
+            @Override public void markOpenBore(int y){
+                BitSet bs=activeColumnCarvedBore.get();
+                int idx=y-chunk.getMinBuildHeight();
+                if(bs!=null&&idx>=0)bs.set(idx);}
+            @Override public boolean isCarvedBore(int y){
+                BitSet bs=activeColumnCarvedBore.get();
+                int idx=y-chunk.getMinBuildHeight();
+                return bs!=null&&idx>=0&&bs.get(idx);}};
     }
 
+    /** Cached [startDemY, endDemY, totalLengthM] per tunnel way. */
+    private double[] tunnelChordProfile(
+            OsmStructureIndex.OsmStructure s){
+        long key=structureCacheKey(s);
+        double[] c=key!=0L?tunnelChordCache.get(key):null;
+        if(c!=null)return c;
+        OsmStructureIndex.OsmNode n0=s.startNode();
+        OsmStructureIndex.OsmNode n1=s.endNode();
+        double e0=n0!=null&&tdf!=null
+            ?tdf.getElevationInterpolated(n0.lat,n0.lon):0.0;
+        double e1=n1!=null&&tdf!=null
+            ?tdf.getElevationInterpolated(n1.lat,n1.lon):e0;
+        boolean warmDem=tdf!=null&&e0>-49.5&&e1>-49.5;
+        int y0=n0!=null&&tdf!=null
+            ?TerraDensityFunctions.elevMetersToSurfaceY(
+                e0>-49.5?e0:(e1>-49.5?e1:0.0),true)
+            :64;
+        int y1=n1!=null&&tdf!=null
+            ?TerraDensityFunctions.elevMetersToSurfaceY(
+                e1>-49.5?e1:(e0>-49.5?e0:0.0),true)
+            :y0;
+        double len=bridgeTotalLength(s);
+        double[] res=new double[]{y0,y1,len};
+        if(key!=0L&&warmDem)tunnelChordCache.put(key,res);
+        return res;}
 
+    private static TunnelShape resolvedTunnelShape(
+            OsmStructureIndex.OsmStructure t){
+        if(t.tunnelShape!=null
+                &&t.tunnelShape!=TunnelShape.NONE)
+            return t.tunnelShape;
+        return t.type==OsmStructureIndex
+                .StructureType.RAILWAY
+            ?TunnelShape.SUBWAY_TUBE
+            :TunnelShape.ARCHED_ROAD;}
 
+    private static int tunnelCrownDepthBlocks(
+            OsmStructureIndex.OsmStructure t){
+        TunnelShape ts=resolvedTunnelShape(t);
+        int boreH=TunnelGeometry.boreHeightFor(ts);
+        double[] lb=OsmLayerRules.levelBoundsForDepth(t.layer,t.levelTag);
+        if(ts==TunnelShape.PEDESTRIAN_SUBWAY
+                &&lb!=null&&lb[1]<0.0){
+            int floorOff=undergroundLevelFloorOffset(lb[0]);
+            return Math.max(3, floorOff-boreH);
+        }
+        int effLvl=OsmLayerRules.effectiveTunnelLevel(
+            t.layer,t.levelTag);
+        if(t.type==OsmStructureIndex.StructureType.RAILWAY
+                &&lb!=null&&lb[0]<0.0){
+            int fromLvl=Math.min(OsmLayerRules.MAX_LAYER,Math.max(1,
+                (int)Math.ceil(-lb[0])));
+            effLvl=Math.max(effLvl,fromLvl);
+        }
+        return TunnelGeometry.BASE_DEPTH
+            +(effLvl-1)*TunnelGeometry.LEVEL_STRIDE;}
 
+    /**
+     * True for one and the same map node. The floors of a station lie above one another, so two nodes
+     * in the same place are different when both have an ID; without IDs the place has to do.
+     */
+    private static boolean sameNode(
+            OsmStructureIndex.OsmNode a,
+            OsmStructureIndex.OsmNode b,double eps){
+        if(a.nodeId!=0L&&b.nodeId!=0L)
+            return a.nodeId==b.nodeId;
+        return Math.abs(a.lat-b.lat)<eps
+            &&Math.abs(a.lon-b.lon)<eps;}
 
+    /** True when {@code n} is one of {@code t}'s own map nodes, so the map says they are joined. */
+    private static boolean sharesNode(
+            OsmStructureIndex.OsmNode n,
+            OsmStructureIndex.OsmStructure t){
+        if(n==null||t==null||t.nodes==null)return false;
+        for(OsmStructureIndex.OsmNode tn:t.nodes)
+            if(sameNode(tn,n,5e-6))return true;
+        return false;}
 
+    /**
+     * True at the lower end of a stair (by its {@code incline}) when a path without underground tags
+     * leads on from there into {@code t}: the map joins the stair to the passage through that path.
+     */
+    private static boolean leadsOnInto(
+            OsmStructureIndex.OsmNode n,
+            OsmStructureIndex.OsmStructure stair,
+            OsmStructureIndex.OsmStructure t,
+            List<OsmStructureIndex.OsmStructure>
+                surfaceWays){
+        String incline=stair.inclineTag==null?""
+            :stair.inclineTag.trim();
+        boolean lowerEnd="up".equalsIgnoreCase(incline)
+                &&n==stair.startNode()
+            ||"down".equalsIgnoreCase(incline)
+                &&n==stair.endNode();
+        if(!lowerEnd||surfaceWays==null)return false;
+        for(OsmStructureIndex.OsmStructure w:surfaceWays){
+            if(w.osmId==stair.osmId||isStepsWay(w)
+                    ||w.type!=OsmStructureIndex
+                        .StructureType.FOOTWAY
+                    ||!sharesNode(n,w))continue;
+            for(OsmStructureIndex.OsmNode wn:w.nodes)
+                if(sharesNode(wn,t))return true;}
+        return false;}
 
+    /**
+     * Buried ways that a stair end leads to: those it shares a map node with. Without any, a passage
+     * it ends in counts too, but not one that lies under a street the end is joined to, unless the
+     * street path leads on into it, and never a railway, which only passes below.
+     */
+    private List<OsmStructureIndex.OsmStructure>
+            stairEndWays(
+                OsmStructureIndex.OsmNode n,
+                OsmStructureIndex.OsmStructure self,
+                boolean atSurface,
+                List<OsmStructureIndex.OsmStructure>
+                    allBuriedTunnels,
+                List<OsmStructureIndex.OsmStructure>
+                    surfaceWays){
+        List<OsmStructureIndex.OsmStructure> joined=
+            new ArrayList<>(),near=new ArrayList<>();
+        for(OsmStructureIndex.OsmStructure t:
+                endpointAllConnectedTunnels(
+                    n,self,allBuriedTunnels)){
+            if(sharesNode(n,t))joined.add(t);
+            else if(t.type!=OsmStructureIndex
+                        .StructureType.RAILWAY
+                    &&(!atSurface||leadsOnInto(
+                        n,self,t,surfaceWays)))near.add(t);}
+        return joined.isEmpty()?near:joined;}
 
+    /** Floor of a stair by its own tags alone: {@code layer} first, else the deepest {@code level}. */
+    private static int stairOwnFloor(
+            OsmStructureIndex.OsmStructure s){
+        double[] lb=OsmLayerRules.levelBoundsForDepth(
+            s.layer,s.levelTag);
+        return lb!=null&&lb[0]<0.0
+            ?undergroundLevelFloorOffset(lb[0])
+            :TunnelGeometry.BASE_DEPTH
+                +(OsmLayerRules.effectiveTunnelLevel(
+                    s.layer,s.levelTag)-1)
+                    *TunnelGeometry.LEVEL_STRIDE
+                +TunnelGeometry.boreHeightFor(
+                    TunnelShape.PEDESTRIAN_SUBWAY);}
 
+    /**
+     * Floor of a stair end that joins no passage. On a landing it meets the next flight, at the
+     * shallowest floor of the flights there. Otherwise it is out on the street, unless its own
+     * {@code level} says that this end is below ground: the stair's range without the floor of the
+     * way {@code joined} at its other end, which is again its {@code layer} first.
+     */
+    private static int looseStairFloor(
+            OsmStructureIndex.OsmNode n,
+            OsmStructureIndex.OsmStructure self,
+            OsmStructureIndex.OsmStructure joined,
+            List<OsmStructureIndex.OsmStructure>
+                allBuriedTunnels){
+        int own=stairOwnFloor(self),landing=-1;
+        for(OsmStructureIndex.OsmStructure t:
+                allBuriedTunnels){
+            if(t.osmId==self.osmId
+                    ||t.tunnelShape!=TunnelShape.SUBWAY_STAIRS
+                    ||!sharesNode(n,t))continue;
+            landing=Math.min(landing<0?own:landing,
+                stairOwnFloor(t));}
+        if(landing>=0)return landing;
+        double[] lv=OsmLayerRules.parseLevelBounds(
+            self.levelTag);
+        if(lv==null)return 0;
+        double[] at=joined==null?null:joined.layer<=-1
+            ?new double[]{joined.layer,joined.layer}
+            :OsmLayerRules.parseLevelBounds(joined.levelTag);
+        double end=at!=null&&lv[1]>lv[0]
+                &&Math.abs(at[1]-lv[1])<0.01
+            ?lv[0]:lv[1];
+        return end<0.0?own:0;}
 
+    /** The way in {@code ways} whose floor is nearest to {@code floorOff}; the shallower one on a tie. */
+    private static OsmStructureIndex.OsmStructure
+            nearestFloor(
+                List<OsmStructureIndex.OsmStructure> ways,
+                int floorOff){
+        OsmStructureIndex.OsmStructure best=null;
+        for(OsmStructureIndex.OsmStructure t:ways){
+            if(best==null){best=t;continue;}
+            int a=tunnelFloorOffsetFor(t),
+                b=tunnelFloorOffsetFor(best);
+            int d=Math.abs(a-floorOff)-Math.abs(b-floorOff);
+            if(d<0||(d==0&&a<b))best=t;}
+        return best;}
 
-    private static boolean isStepsWay(
+    private boolean endpointTouchesTunnel(
+            OsmStructureIndex.OsmNode n,
+            OsmStructureIndex.OsmStructure t){
+        final double EPS=5e-6;
+        final double degPad=0.00006; // ~6.5 m fast bbox guard
+        if(n.lat<t.minLat-degPad||n.lat>t.maxLat+degPad
+            ||n.lon<t.minLon-degPad||n.lon>t.maxLon+degPad)
+            return false;
+        for(OsmStructureIndex.OsmNode tn:t.nodes)
+            if(Math.abs(tn.lat-n.lat)<EPS
+                    &&Math.abs(tn.lon-n.lon)<EPS)
+                return true;
+        return t.distanceToLine(n.lat,n.lon)
+            <=tunnelInnerHalfWidth(t)+0.65;}
+
+    private OsmStructureIndex.OsmStructure
+            endpointConnectedTunnel(
+                OsmStructureIndex.OsmNode n,
+                OsmStructureIndex.OsmStructure self,
+                List<OsmStructureIndex.OsmStructure>
+                    allBuriedTunnels){
+        if(n==null||allBuriedTunnels==null)return null;
+        OsmStructureIndex.OsmStructure bestT=null;
+        int bestDepth=Integer.MAX_VALUE;
+        for(OsmStructureIndex.OsmStructure t:
+                allBuriedTunnels){
+            if(t.osmId==self.osmId)continue;
+            if(t.tunnelShape==TunnelShape.SUBWAY_STAIRS)
+                continue;
+            if(endpointTouchesTunnel(n,t)){
+                int d=tunnelCrownDepthBlocks(t);
+                if(d<bestDepth){
+                    bestDepth=d;
+                    bestT=t;}}}
+        return bestT;}
+
+    private List<OsmStructureIndex.OsmStructure>
+            endpointAllConnectedTunnels(
+                OsmStructureIndex.OsmNode n,
+                OsmStructureIndex.OsmStructure self,
+                List<OsmStructureIndex.OsmStructure>
+                    allBuriedTunnels){
+        List<OsmStructureIndex.OsmStructure> res=
+            new ArrayList<>();
+        if(n==null||allBuriedTunnels==null)return res;
+        for(OsmStructureIndex.OsmStructure t:
+                allBuriedTunnels){
+            if(t.osmId==self.osmId)continue;
+            if(t.tunnelShape==TunnelShape.SUBWAY_STAIRS)
+                continue;
+            if(endpointTouchesTunnel(n,t))
+                res.add(t);}
+        return res;}
+
+    private int endpointTunnelDepth(
+            OsmStructureIndex.OsmNode n,
+            OsmStructureIndex.OsmStructure self,
+            List<OsmStructureIndex.OsmStructure>
+                allBuriedTunnels){
+        OsmStructureIndex.OsmStructure t=
+            endpointConnectedTunnel(
+                n,self,allBuriedTunnels);
+        if(t==null)return -1;
+        return tunnelCrownDepthBlocks(t);}
+
+    /** Blocks from ground down to this tunnel's floor. World Studio's preview uses it too. */
+    static int tunnelFloorOffsetFor(
+            OsmStructureIndex.OsmStructure t){
+        TunnelShape ts=resolvedTunnelShape(t);
+        return tunnelCrownDepthBlocks(t)
+            +TunnelGeometry.boreHeightFor(ts);}
+
+    private static int undergroundLevelFloorOffset(
+            double osmLevel){
+        if(osmLevel>=0.0)return 0;
+        double clamped=Math.max(OsmLayerRules.MIN_LAYER-0.5,osmLevel);
+        int lvl1Floor=TunnelGeometry.BASE_DEPTH
+            +TunnelGeometry.BORE_HEIGHT_COMPACT; // 12
+        if(clamped>-1.0)
+            return Math.max(3,
+                (int)Math.round(-clamped*lvl1Floor));
+        return lvl1Floor+(int)Math.round(
+            (-clamped-1.0)*TunnelGeometry.LEVEL_STRIDE);}
+
+    /** Buried way that the unified tunnel pass builds. Rooms, platforms and walls below ground are not built. */
+    static boolean isTunnelWay(
+            OsmStructureIndex.OsmStructure s){
+        return switch(s.type){
+            case CANAL_TUNNEL -> true;
+            case ROAD,FOOTWAY,CYCLEWAY,RAILWAY ->
+                s.tunnel||s.underground;
+            default -> false;
+        };}
+
+    static boolean isStepsWay(
             OsmStructureIndex.OsmStructure s){
         return s!=null&&s.subType!=null
             &&"steps".equalsIgnoreCase(s.subType.trim());}
 
+    private OsmStructureIndex.OsmStructure
+            asPromotedSubwayStairs(
+                OsmStructureIndex.OsmStructure s){
+        OsmStructureIndex.OsmStructure copy=
+            new OsmStructureIndex.OsmStructure(
+                s.type,s.subType,s.name,s.nodes,
+                s.isArea,s.osmId,s.material,s.levels,
+                s.height,s.roofShape,s.roofMaterial,
+                s.surface,s.lanes,s.isOneWay,
+                s.minHeight,s.roofHeight,
+                s.roofDirection,s.colour,s.roofColour,
+                s.isPart,s.parentOsmId,s.layer,
+                true,s.isRailBridge,s.bridgeStructure,
+                s.startYear,s.endYear);
+        copy.innerRings=s.innerRings;
+        copy.explicitWidth=s.explicitWidth;
+        copy.underground=true;
+        copy.buildingPassage=false;
+        copy.hasValidLayerContext=true;
+        copy.indoorUpperLevel=false;
+        copy.tunnelShape=TunnelShape.SUBWAY_STAIRS;
+        copy.levelTag=s.levelTag;
+        copy.inclineTag=s.inclineTag;
+        copy.escalator=s.escalator;
+        copy.handrailMode=s.handrailMode;
+        return copy;}
 
+    private static boolean hasWay(
+            List<OsmStructureIndex.OsmStructure> ways,
+            long osmId){
+        for(OsmStructureIndex.OsmStructure w:ways)
+            if(w.osmId==osmId)return true;
+        return false;}
+
+    /**
+     * True when this end of a stair without underground tags goes down: it is joined to a buried
+     * path, ends inside one and joins nothing on the street, or a street path leads on from it into
+     * the passage. A tunnel that only runs below a street stair does not count.
+     */
+    private boolean leadsBelow(
+            OsmStructureIndex.OsmNode n,
+            OsmStructureIndex.OsmStructure stair,
+            List<OsmStructureIndex.OsmStructure>
+                surfaceWays,
+            List<OsmStructureIndex.OsmStructure>
+                allBuried){
+        return endpointConnectedTunnel(
+                n,stair,allBuried)!=null
+            &&!stairEndWays(n,stair,
+                touchesMatchingSurfaceWay(
+                    n,stair,surfaceWays),
+                allBuried,surfaceWays).isEmpty();}
+
+    void promoteUntaggedTunnelEntranceStairs(
+            List<OsmStructureIndex.OsmStructure> roads,
+            List<OsmStructureIndex.OsmStructure> surfaceWays,
+            List<OsmStructureIndex.OsmStructure> stepWays,
+            List<OsmStructureIndex.OsmStructure> roadTunnels,
+            List<OsmStructureIndex.OsmStructure> allBuried){
+        if(allBuried.isEmpty()||roads.isEmpty())return;
+        List<OsmStructureIndex.OsmStructure> toPromote=
+            null;
+        for(OsmStructureIndex.OsmStructure r:roads){
+            if(!isStepsWay(r)||r.tunnel||r.underground)
+                continue;
+            if(leadsBelow(r.startNode(),r,
+                    surfaceWays,allBuried)
+                ||leadsBelow(r.endNode(),r,
+                    surfaceWays,allBuried)){
+                if(toPromote==null)
+                    toPromote=new ArrayList<>();
+                toPromote.add(r);}}
+        if(toPromote==null)return;
+        for(OsmStructureIndex.OsmStructure r:toPromote){
+            roads.remove(r);
+            surfaceWays.remove(r);
+            if(stepWays!=null)stepWays.remove(r);
+            OsmStructureIndex.OsmStructure prom=
+                asPromotedSubwayStairs(r);
+            if(roadTunnels!=null)roadTunnels.add(prom);
+            allBuried.add(prom);}}
 
     private boolean touchesMatchingSurfaceWay(
             OsmStructureIndex.OsmNode n,
@@ -4841,7 +3613,8 @@ public boolean generateStructuresFromList(
                 .StructureType.CYCLEWAY;
         final double EPS=4e-6;
         for(OsmStructureIndex.OsmStructure w:surfaceWays){
-            if(w.osmId==self.osmId)continue;
+            if(w.osmId==self.osmId
+                    ||w.tunnel||w.underground)continue;
             if(selfRail){
                 boolean ok=w.type==OsmStructureIndex
                         .StructureType.RAILWAY
@@ -4869,15 +3642,292 @@ public boolean generateStructuresFromList(
                 ||n.lon<w.minLon-EPS||n.lon>w.maxLon+EPS)
                 continue;
             for(OsmStructureIndex.OsmNode wn:w.nodes)
-                if(Math.abs(wn.lat-n.lat)<EPS
-                        &&Math.abs(wn.lon-n.lon)<EPS)
+                if(sameNode(wn,n,EPS))
                     return true;}
         return false;}
 
+    private double tunnelInnerHalfWidth(
+            OsmStructureIndex.OsmStructure s){
+        if(s.type==OsmStructureIndex
+                .StructureType.CANAL_TUNNEL)
+            return s.explicitWidth>0
+                ?Math.max(2.2,Math.min(
+                    s.explicitWidth/2.0,6.0))
+                :3.0;
+        if(s.type==OsmStructureIndex
+                .StructureType.RAILWAY)
+            return s.tunnelShape==TunnelShape.SUBWAY_TUBE
+                ?2.8:3.0;
+        if(s.type==OsmStructureIndex
+                .StructureType.FOOTWAY
+            ||s.type==OsmStructureIndex
+                .StructureType.CYCLEWAY){
+            double def=s.tunnelShape
+                ==TunnelShape.SUBWAY_STAIRS?1.4:1.8;
+            return Math.max(1.3,
+                (s.explicitWidth>0
+                    ?Math.min(s.explicitWidth/2.0,4.5)
+                    :def)*config.roadWidthScale);}
+        return Math.max(2.5,Math.min(
+            roadHWFor(s)*config.roadWidthScale,8.0));}
 
+    /**
+     * Places one column of any underground tunnel, subway tube, canal tunnel,
+     * portal approach ramp, or sloped subway entrance staircase.
+     *
+     * @return true when this column carved an open-to-sky portal ramp or
+     *         stairwell mouth (so later surface road/park passes skip it).
+     */
+    private boolean placeUnifiedTunnel(
+            ChunkAccess chunk,
+            BlockPos.MutableBlockPos pos,
+            int bx,int bz,
+            int tunnelSurfY,
+            boolean waterAbove,
+            OsmStructureIndex.OsmStructure s,
+            double lat,double lon,
+            List<OsmStructureIndex.OsmStructure>
+                allBuriedTunnels,
+            List<OsmStructureIndex.OsmStructure>
+                surfaceWays){
+        TunnelShape shape=s.tunnelShape!=null
+            &&s.tunnelShape!=TunnelShape.NONE
+            ?s.tunnelShape
+            :(s.type==OsmStructureIndex
+                .StructureType.RAILWAY
+                ?TunnelShape.SUBWAY_TUBE
+                :TunnelShape.ARCHED_ROAD);
+        double innerHW=tunnelInnerHalfWidth(s);
+        double collar=TunnelGeometry
+            .wallCollarWidthFor(waterAbove
+                &&shape!=TunnelShape.CANAL_TUNNEL
+                ?TunnelShape.UNDERWATER_TUBE:shape);
 
+        if(shape==TunnelShape.SUBWAY_STAIRS){
+            return placeSubwayStairsWay(
+                chunk,pos,bx,bz,tunnelSurfY,waterAbove,
+                s,innerHW,collar,lat,lon,
+                allBuriedTunnels,surfaceWays);
+        }
 
+        double dist=s.distanceToLine(lat,lon);
+        if(dist>innerHW+collar+0.15)return false;
 
+        double[] chord=tunnelChordProfile(s);
+        double totalLen=chord[2];
+        double dfnStart=distAlongLine(lat,lon,s,true);
+        double dfnEnd=distAlongLine(lat,lon,s,false);
+        double frac=totalLen>0.01
+            ?Math.max(0.0,Math.min(1.0,
+                dfnStart/totalLen)):0.5;
+        int chordY=(int)Math.round(
+            chord[0]+(chord[1]-chord[0])*frac);
+        int refSurfY=TunnelGeometry
+            .computeReferenceSurfaceY(
+                tunnelSurfY,chordY);
+
+        int effLevel=OsmLayerRules.effectiveTunnelLevel(
+            s.layer,s.levelTag);
+        int baseDepth=tunnelCrownDepthBlocks(s);
+
+        if(s.osmId!=0&&tunnelShapeLogged.add(s.osmId))
+            LOGGER.info("TUNNEL SHAPE: {} '{}' -> {} "
+                +"(layer={}, level={}, effLvl={}, "
+                +"depth={}b, len={}m)",
+                s.osmId,s.name!=null?s.name:"?",
+                shape,s.layer,s.levelTag,effLevel,
+                baseDepth,(int)Math.round(totalLen));
+
+        int aStart=endpointTunnelDepth(
+            s.startNode(),s,allBuriedTunnels);
+        int aEnd=endpointTunnelDepth(
+            s.endNode(),s,allBuriedTunnels);
+        int axial=(int)Math.round(dfnStart);
+
+        // Depth interpolation on underground branch connectors
+        int localDepth=baseDepth;
+        if(s.layer==0&&s.levelTag==null
+                &&aStart>0&&aEnd>0&&aStart!=aEnd){
+            localDepth=(int)Math.round(
+                aStart+(aEnd-aStart)*frac);
+        }
+
+        // Surface portal ramp at genuine dry-land portals
+        int portalRise=0;
+        boolean allowOpenPortal=false;
+        if(!waterAbove&&totalLen>=18.0
+                &&shape!=TunnelShape.CANAL_TUNNEL){
+            boolean pStart=aStart<0
+                &&touchesMatchingSurfaceWay(
+                    s.startNode(),s,surfaceWays);
+            boolean pEnd=aEnd<0
+                &&touchesMatchingSurfaceWay(
+                    s.endNode(),s,surfaceWays);
+            if(pStart||pEnd){
+                double dPortal=Math.min(
+                    pStart?dfnStart:Double.MAX_VALUE,
+                    pEnd?dfnEnd:Double.MAX_VALUE);
+                int boreH=TunnelGeometry
+                    .boreHeightFor(shape);
+                int totalClimb=localDepth+boreH;
+                double rampLenM=Math.min(
+                    Math.max(totalLen*0.42,8.0),
+                    totalClimb*2.0);
+                if(dPortal<rampLenM){
+                    portalRise=(int)Math.round(
+                        totalClimb
+                        *(1.0-dPortal/rampLenM));
+                    allowOpenPortal=true;}}}
+
+        int tTopY=refSurfY-localDepth+portalRise;
+        if(!allowOpenPortal){
+            tTopY=applyCrossLayerClearance(
+                tTopY,localDepth,s,lat,lon,
+                tunnelSurfY,allBuriedTunnels);
+        }
+        boolean isRail=s.type==OsmStructureIndex
+            .StructureType.RAILWAY;
+        boolean isCycle=s.type==OsmStructureIndex
+            .StructureType.CYCLEWAY;
+        boolean isFoot=s.type==OsmStructureIndex
+                .StructureType.FOOTWAY
+            ||isCycle;
+        BlockState roadFloor=isFoot?STONE_BRICK
+            :roadSurf(s.subType,s.surface);
+        boolean drawMarkings=!isRail&&!isFoot
+            &&config.buildingDetail>=2
+            &&isMain(s.subType)
+            &&markingsExistNow();
+        double signedDist=
+            signedDistanceToNearestSegmentMeters(
+                s,lat,lon);
+
+        TunnelGeometry.placeBuriedOrPortalColumn(
+            osmTunnelWriter(chunk,pos,bx,bz),
+            shape,isRail,isCycle,dist,signedDist,
+            innerHW,axial,refSurfY,tTopY,
+            waterAbove,allowOpenPortal,
+            roadFloor,drawMarkings);
+
+        return allowOpenPortal&&!waterAbove
+            &&tTopY>=refSurfY-2&&dist<=innerHW+1.2;}
+
+    /**
+     * Smooth 1-Lipschitz cross-layer clearance at crossings (e.g. Ulmbergtunnel
+     * {@code layer=-2} passing beneath a {@code layer=-1} hillside walkway whose
+     * independent portal {@code chordY} sits higher on the slope): ensures a deeper
+     * layer's crown stays at least 2 blocks beneath any shallower layer's floor,
+     * ramping smoothly at <= 1 block per horizontal meter away from the crossing.
+     */
+    private int applyCrossLayerClearance(
+            int tTopY,
+            int selfDepthBlocks,
+            OsmStructureIndex.OsmStructure self,
+            double lat,double lon,
+            int tunnelSurfY,
+            List<OsmStructureIndex.OsmStructure>
+                allBuriedTunnels){
+        if(selfDepthBlocks<=TunnelGeometry.BASE_DEPTH
+                ||allBuriedTunnels==null
+                ||allBuriedTunnels.isEmpty())
+            return tTopY;
+        final double degPad=0.00035; // ~38m fast bbox reject
+        final double rampMeters=8.0;
+        int clampedTop=tTopY;
+        for(OsmStructureIndex.OsmStructure other
+                :allBuriedTunnels){
+            if(other==self||other.tunnelShape
+                    ==TunnelShape.SUBWAY_STAIRS)
+                continue;
+            int oDepth=tunnelCrownDepthBlocks(other);
+            // Less than one floor apart (level=-5.8 beside -6): one cannot pass over the
+            // other, so both stay at the depth of their own tags.
+            if(selfDepthBlocks-oDepth
+                    <TunnelGeometry.LEVEL_STRIDE)continue;
+            if(lat<other.minLat-degPad
+                    ||lat>other.maxLat+degPad
+                    ||lon<other.minLon-degPad
+                    ||lon>other.maxLon+degPad)
+                continue;
+            double otherOuter=
+                tunnelInnerHalfWidth(other)+1.25;
+            double dOther=other.distanceToLine(lat,lon);
+            double gapM=Math.max(0.0,dOther-otherOuter);
+            if(gapM>rampMeters)continue;
+
+            TunnelShape oShape=resolvedTunnelShape(other);
+            double[] oChord=tunnelChordProfile(other);
+            double oLen=oChord[2];
+            double oDfn=distAlongLine(
+                lat,lon,other,true);
+            double oFrac=oLen>0.01
+                ?Math.max(0.0,Math.min(1.0,oDfn/oLen))
+                :0.5;
+            int oChordY=(int)Math.round(
+                oChord[0]+(oChord[1]-oChord[0])*oFrac);
+            int oRefY=TunnelGeometry
+                .computeReferenceSurfaceY(
+                    tunnelSurfY,oChordY);
+            int oTopY=Math.min(
+                oRefY-2,oRefY-oDepth);
+            int oFloorY=oTopY
+                -TunnelGeometry.boreHeightFor(oShape);
+
+            clampedTop=clampCrossLayerCrownY(
+                clampedTop,oFloorY,gapM);}
+        return clampedTop;}
+
+    /**
+     * Pure 1-Lipschitz clearance clamp: keeps a deeper tunnel's crown at least
+     * 2 blocks below a shallower tunnel's floor ({@code shallowerFloorY - 2}),
+     * relaxing smoothly at 1 block per horizontal meter away from the crossing.
+     */
+    public static int clampCrossLayerCrownY(
+            int tTopY,int shallowerFloorY,double gapMeters){
+        if(gapMeters>8.0)return tTopY;
+        int maxAllowed=(shallowerFloorY-2)
+            +(int)Math.floor(Math.max(0.0,gapMeters));
+        return Math.min(tTopY,maxAllowed);}
+
+    private void placeBuriedTunnelsSingleColumn(
+            LevelChunk chunk,
+            BlockPos.MutableBlockPos pos,
+            int bx,int bz,int surfaceY,
+            boolean waterCol,
+            double lat,double lon,
+            List<OsmStructureIndex.OsmStructure>
+                allBuriedTunnels,
+            List<OsmStructureIndex.OsmStructure>
+                surfaceWays){
+        List<OsmStructureIndex.OsmStructure> enabled=
+            new ArrayList<>();
+        for(OsmStructureIndex.OsmStructure t
+                :allBuriedTunnels){
+            if(t.type==OsmStructureIndex
+                    .StructureType.RAILWAY){
+                if(config.railways)enabled.add(t);
+            }else if(t.type==OsmStructureIndex
+                    .StructureType.CANAL_TUNNEL){
+                enabled.add(t);
+            }else if(config.roads){
+                enabled.add(t);}}
+        if(enabled.isEmpty())return;
+        if(enabled.size()>1){
+            enabled.sort(Comparator
+                .comparingInt(this::tunnelSortPriority)
+                .thenComparingLong(a->a.osmId));}
+        int datumY=smoothedSingleTunnelDatumY(
+            chunk,pos,bx,bz,surfaceY);
+        BitSet colCarved=new BitSet(512);
+        activeColumnCarvedBore.set(colCarved);
+        try{
+            for(OsmStructureIndex.OsmStructure t:enabled){
+                activeStructure.set(t);
+                placeUnifiedTunnel(chunk,pos,bx,bz,
+                    datumY,waterCol,t,lat,lon,
+                    allBuriedTunnels,surfaceWays);}
+        }finally{
+            activeColumnCarvedBore.remove();}}
 
     // ================================================================
     // SINGLE BLOCK API
@@ -4911,9 +3961,8 @@ public boolean generateStructuresFromList(
     }
 
     private static int singleBlockPassRank(OsmStructureIndex.OsmStructure s) {
-        if (isBuriedRoute(s)) return 0;
-        if (s.underground && s.type==OsmStructureIndex.StructureType.BUILDING_PART)return 2;
-        if (s.tunnel || s.underground) {
+        if (s.tunnel || s.underground
+                || s.type == OsmStructureIndex.StructureType.CANAL_TUNNEL) {
             return 1;
         }
         return switch (s.type) {
@@ -4931,6 +3980,60 @@ public boolean generateStructuresFromList(
         };
     }
 
+    /**
+     * A placement list split by use. Built once per batch: splitting the list again
+     * for every column would repeat the stair and tunnel search thousands of times.
+     */
+    static final class Split {
+        final List<OsmStructureIndex.OsmStructure>
+            roads=new ArrayList<>(),
+            bridges=new ArrayList<>(),
+            railways=new ArrayList<>(),
+            allBuriedTunnels=new ArrayList<>(),
+            surfaceWays=new ArrayList<>(),
+            aboveGroundBuildings=new ArrayList<>();
+    }
+
+    Split split(List<OsmStructureIndex.OsmStructure> allStructures){
+        Split out=new Split();
+        List<OsmStructureIndex.OsmStructure>
+            roads=out.roads,bridges=out.bridges,
+            railways=out.railways,
+            allBuriedTunnels=out.allBuriedTunnels,
+            surfaceWays=out.surfaceWays,
+            aboveGroundBuildings=out.aboveGroundBuildings;
+        for(OsmStructureIndex.OsmStructure r:
+                allStructures)
+            switch(r.type){
+                case ROAD,FOOTWAY,CYCLEWAY->{
+                    if(r.indoorUpperLevel)break;
+                    if(r.tunnel||r.underground)
+                        allBuriedTunnels.add(r);
+                    else{
+                        roads.add(r);
+                        surfaceWays.add(r);}}
+                case BRIDGE->{
+                    bridges.add(r);
+                    surfaceWays.add(r);}
+                case RAILWAY->{
+                    if(r.indoorUpperLevel)break;
+                    if(r.tunnel||r.underground)
+                        allBuriedTunnels.add(r);
+                    else{
+                        railways.add(r);
+                        surfaceWays.add(r);}}
+                case CANAL_TUNNEL->
+                    allBuriedTunnels.add(r);
+                case BUILDING,BUILDING_PART->{
+                    if(!r.underground)
+                        aboveGroundBuildings.add(r);}
+                default->{}
+            }
+        promoteUntaggedTunnelEntranceStairs(
+            roads,surfaceWays,null,null,
+            allBuriedTunnels);
+        return out;}
+
     public void placeSingleBlock(LevelChunk chunk,
             BlockPos.MutableBlockPos pos,
             int bx,int bz,int surfaceY,
@@ -4938,115 +4041,60 @@ public boolean generateStructuresFromList(
             double lat,double lon,
             List<OsmStructureIndex.OsmStructure>
             allStructures){
-        var lights=new RouteBatch();
-        placeSingleBlock(chunk,pos,bx,bz,surfaceY,s,lat,lon,allStructures,lights);
-        if(allStructures!=null){
-            int ground=findSolidGround(chunk,pos,bx,bz,surfaceY);
-            for(var route:allStructures)if(isBuriedRoute(route)){
-                activeStructure.set(route);
-                repairBuriedRouteCore(chunk,pos,route,routeWork(route,allStructures,lights),lights,
-                    bx,bz,ground,lat,lon);
-            }
-        }
-        activeStructure.remove();
-        finishUndergroundLighting(chunk,lights);
-    }
-    private record IndoorFloor(OsmStructureIndex.OsmStructure owner,BlockState floor,BlockState rail,int rank){}
-    static final class RouteBatch {
-        private final java.util.Map<UndergroundRooms.Detail,IndoorFloor> indoor=new java.util.HashMap<>();
-        private final java.util.IdentityHashMap<OsmStructureIndex.OsmStructure,UndergroundGrade> grades=new java.util.IdentityHashMap<>();
-        private final java.util.Map<BlockPos,LampSite> sites=new java.util.LinkedHashMap<>();
-        private final java.util.Set<BlockPos> carvedBores=new java.util.HashSet<>();
-        private final java.util.IdentityHashMap<OsmStructureIndex.OsmStructure,RouteWork> work=new java.util.IdentityHashMap<>();
-        private final java.util.IdentityHashMap<OsmStructureIndex.OsmStructure,RouteProfile> profiles=
-            new java.util.IdentityHashMap<>();
-    }
+        placeSingleBlock(chunk,pos,bx,bz,surfaceY,
+            s,lat,lon,split(allStructures));}
+
     void placeSingleBlock(LevelChunk chunk,
             BlockPos.MutableBlockPos pos,
             int bx,int bz,int surfaceY,
             OsmStructureIndex.OsmStructure s,
             double lat,double lon,
-            List<OsmStructureIndex.OsmStructure>
-            allStructures,RouteBatch batch){
+            Split all){
+        // Never draw an unbuilt underground feature on the street above it.
+        if(s.underground&&!isTunnelWay(s))return;
         activeStructure.set(s);
         int groundY=findSolidGround(chunk,pos,
             bx,bz,surfaceY);
-        if(isBuriedRoute(s)){
-            var profile=routeWork(s,allStructures,batch);
-            routeColumn(chunk,pos,s,profile,batch,bx,bz,groundY,lat,lon);
-            return;
-        }
-        if(hasBasement(s) || (s.underground && (s.type==OsmStructureIndex.StructureType.BUILDING
-                || s.type==OsmStructureIndex.StructureType.BUILDING_PART))){
-            if(config.buildings)buriedColumn(chunk,pos,s,buriedPlan(s,allStructures),allStructures,batch,bx,bz,groundY,lat,lon);
-            if(s.underground)return;
-        }
-        if(s.underground){
-            if(isBuriedBarrierFeature(s) && isBuriedFeatureEnabled(s))
-                buriedBarrierColumn(chunk,pos,s,groundY,bx,bz,lat,lon);
-            if(allStructures!=null)for(var route:allStructures)if(isBuriedRoute(route)){
-                activeStructure.set(route);
-                repairBuriedRouteCore(chunk,pos,route,routeWork(route,allStructures,batch),batch,
-                    bx,bz,groundY,lat,lon);
-            }
-            activeStructure.set(s);
-            return; // Never leak unsupported underground features back onto the surface.
-        }
         int bridgeY=findWaterSurface(chunk,pos,
             bx,bz,Math.max(surfaceY,groundY));
         boolean waterCol=bridgeY>groundY;
         List<OsmStructureIndex.OsmStructure>
-            roads=new ArrayList<>(),
-            bridges=new ArrayList<>(),
-            railways=new ArrayList<>(),
-            surfaceWays=new ArrayList<>(),
-            aboveGroundBuildings=new ArrayList<>();
-        for(OsmStructureIndex.OsmStructure r:
-                allStructures)
-            switch(r.type){
-                case ROAD,FOOTWAY,CYCLEWAY->{
-                    if(r.indoorUpperLevel||isBuriedRoute(r))break;
-                    roads.add(r);
-                    surfaceWays.add(r);}
-                case BRIDGE->{
-                    bridges.add(r);
-                    surfaceWays.add(r);}
-                case RAILWAY->{
-                    if(r.indoorUpperLevel||isBuriedRoute(r))break;
-                    railways.add(r);
-                    surfaceWays.add(r);}
-                case BUILDING,BUILDING_PART->
-                    {if(!r.underground)aboveGroundBuildings.add(r);}
-                default->{}
-            }
+            roads=all.roads,
+            bridges=all.bridges,
+            railways=all.railways,
+            allBuriedTunnels=all.allBuriedTunnels,
+            surfaceWays=all.surfaceWays,
+            aboveGroundBuildings=all.aboveGroundBuildings;
         activeChunkBuildings.set(aboveGroundBuildings);
         activeChunkRailways.set(railways);
         try{
+        int rampY=rampY(bx,bz,groundY);
+        if(coveredByBridge(s,bx,bz,rampY))return;
+        OsmBridgeBuilder.Chunk nearBridges=activeChunkBridges.get();
+        if(nearBridges!=null&&nearBridges.owns(s))return;
         switch(s.type){
             case BUILDING->{
-                boolean underBridge=
-                    isUnderBridgeZone(
-                        lat,lon,bridges);
                 boolean hasCoveringPart=false;
                 for(OsmStructureIndex.OsmStructure bp
                         :aboveGroundBuildings){
                     if(bp.type==OsmStructureIndex
                             .StructureType.BUILDING_PART
+                            &&!(s.height>0&&bp.minHeight>=s.height)
                             &&bp.containsPoint(lat,lon)){
                         hasCoveringPart=true;break;}}
+                // a pier looks like a wall that already stands here
+                OsmBridgeBuilder.Chunk spans=activeChunkBridges.get();
+                boolean pier=spans!=null&&spans.underside(bx&15,bz&15)!=Integer.MAX_VALUE;
                 if(config.buildings
                         &&!hasCoveringPart
-                        &&(!underBridge
-                        ||isTransportationBuilding(s))
-                        &&!hasBuildingAbove(chunk,pos,
+                        &&fitsUnderBridge(s,bx,bz,groundY)
+                        &&(pier||!hasBuildingAbove(chunk,pos,
                             bx,bz,groundY))
-                    placeBuilding(chunk,pos,bx,bz,
-                        groundY,s,lat,lon,roads,
-                        bridges);}
+                        &&placeBuilding(chunk,pos,bx,bz,
+                            groundY,s,lat,lon,roads,
+                            bridges))
+                    joinBridge(chunk,pos,bx,bz,groundY,s);}
             case BUILDING_PART->{
-                boolean underBridge=
-                    isUnderBridgeZone(
-                        lat,lon,bridges);
                 boolean hasGroundPartOrHull=false;
                 if(s.minHeightBlocks()>0){
                     for(OsmStructureIndex.OsmStructure other
@@ -5056,55 +4104,71 @@ public boolean generateStructuresFromList(
                                 &&other.containsPoint(lat,lon)){
                             hasGroundPartOrHull=true;break;}}}
                 if(config.buildings
-                        &&(!underBridge
-                        ||isTransportationBuilding(s)))
-                    placeBuildingPart(chunk,pos,bx,bz,
-                        groundY,s,lat,lon,roads,
-                        bridges,hasGroundPartOrHull);}
+                        &&fitsUnderBridge(s,bx,bz,groundY)
+                        &&placeBuildingPart(chunk,pos,bx,bz,
+                            groundY,s,lat,lon,roads,
+                            bridges,hasGroundPartOrHull))
+                    joinBridge(chunk,pos,bx,bz,groundY,s);}
             case BRIDGE->{
-                if(config.bridges)
-                    placeBridge(chunk,pos,bx,bz,
-                        bridgeY,s,lat,lon,roads,
-                        railways,bridges);}
+                // all bridges of the column at once, from the whole list
+                OsmBridgeBuilder.Chunk spans=activeChunkBridges.get();
+                if(config.bridges&&spans!=null&&spans.any())
+                    placeBridges(chunk,pos,spans,bx,bz,groundY,5);}
             case ROAD->{
                 if(config.roads&&!s.indoorUpperLevel){
-                    if(!waterCol)
+                    if(s.tunnel||s.underground)
+                        placeBuriedTunnelsSingleColumn(
+                            chunk,pos,bx,bz,surfaceY,
+                            waterCol,lat,lon,
+                            allBuriedTunnels,surfaceWays);
+                    else if(!waterCol)
                         placeRoadNearest(chunk,
-                            pos,bx,bz,groundY,roads,
+                            pos,bx,bz,rampY,roads,
                             bridges,lat,lon);}}
             case FOOTWAY,CYCLEWAY->{
                 if(config.roads&&!s.indoorUpperLevel){
-                    if(!waterCol&&isStepsWay(s))
+                    // the entrance stairs found above are in this list as buried copies
+                    boolean promotedStair=isStepsWay(s)
+                        &&hasWay(allBuriedTunnels,s.osmId);
+                    if(s.tunnel||s.underground
+                            ||promotedStair)
+                        placeBuriedTunnelsSingleColumn(
+                            chunk,pos,bx,bz,surfaceY,
+                            waterCol,lat,lon,
+                            allBuriedTunnels,surfaceWays);
+                    else if(!waterCol&&isStepsWay(s))
                         placeSurfaceSteps(chunk,pos,
                             bx,bz,-1,-1,null,s,
                             bridges,surfaceWays,
                             lat,lon);
-                    else if(!waterCol)
+                    else if(!waterCol&&!bridgeBlocks(bx,bz,rampY)){
                         placeFootway(chunk,pos,
-                            bx,bz,groundY,s,bridges,
-                            lat,lon);}}
+                            bx,bz,rampY,s,bridges,
+                            lat,lon);
+                        if(s.distanceToLine(lat,lon)<=config.roadWidthScale)
+                            placeRampLip(chunk,pos,bx,bz,rampY);}}}
             case RAILWAY->{
                 if(config.railways&&!s.indoorUpperLevel){
-                    if(!waterCol)
+                    if(s.tunnel||s.underground)
+                        placeBuriedTunnelsSingleColumn(
+                            chunk,pos,bx,bz,surfaceY,
+                            waterCol,lat,lon,
+                            allBuriedTunnels,surfaceWays);
+                    else if(!waterCol)
                         placeRailway(chunk,pos,bx,bz,
-                            groundY,s,bridges,
-                            surfaceWays,
+                            rampY,s,bridges,
+                            allBuriedTunnels,surfaceWays,
                             waterCol,lat,lon);}}
-            case WALL->{
-                if(config.walls)
-                    placeLinearBarrier(chunk,pos,bx,bz,
-                        groundY,s,lat,lon,
-                        STONE_WALL,2);}
-            case FENCE,BARRIER->{
-                if(config.walls)
-                    placeLinearBarrier(chunk,pos,bx,bz,
-                        groundY,s,lat,lon,
-                        OAK_FENCE,1);}
-            case HEDGE->{
-                if(config.walls)
-                    placeLinearBarrier(chunk,pos,bx,bz,
-                        groundY,s,lat,lon,
-                        OAK_LEAVES,2);}
+            case CANAL_TUNNEL->{
+                placeBuriedTunnelsSingleColumn(
+                    chunk,pos,bx,bz,surfaceY,
+                    waterCol,lat,lon,
+                    allBuriedTunnels,surfaceWays);}
+            // same shapes as in a whole chunk: a city wall is no garden wall
+            case WALL,FENCE,BARRIER,HEDGE->
+                processNonBuilding(chunk,pos,bx,bz,
+                    groundY,s,lat,lon,roads,bridges,
+                    railways);
             case GARDEN,PARK->{
                 if(config.gardens
                         &&s.containsPoint(lat,lon))
@@ -5133,11 +4197,11 @@ public boolean generateStructuresFromList(
             case STREET_LAMP->{
                 if(config.streetLights)
                     placeStreetLamp(chunk,pos,bx,bz,
-                        groundY,s,lat,lon);}
+                        rampY,s,lat,lon);}
             case NODE_FEATURE->{
                 if(config.streetLights)
                     placeNodeFeature(chunk,pos,bx,bz,
-                        groundY,s,lat,lon,roads,
+                        rampY,s,lat,lon,roads,
                         railways);}
             case SAND->{
                 if(config.landuse
@@ -5208,6 +4272,9 @@ public boolean generateStructuresFromList(
             List<OsmStructureIndex.OsmStructure>
             railways){
         if(s.underground||s.indoorUpperLevel)return;
+        if(coveredByBridge(s,bx,bz,sy))return;
+        OsmBridgeBuilder.Chunk spans=activeChunkBridges.get();
+        if(spans!=null&&spans.owns(s))return;
         switch(s.type){
             case WALL->{
                 if(config.walls){
@@ -5414,6 +4481,8 @@ public boolean generateStructuresFromList(
                 +building.nodes[j].lon)/2.0;
             for(OsmStructureIndex.OsmStructure road:
                     roads){
+                if(road.tunnel||road.underground)
+                    continue;
                 double dist=road.distanceToLine(
                     midLat,midLon);
                 if(dist<bestDist){
@@ -5531,7 +4600,8 @@ public boolean generateStructuresFromList(
             try {
                 for (OsmStructureIndex.OsmStructure cand : this.index.getStructuresForChunk(
                         cLat - 0.0005, cLat + 0.0005, cLon - 0.0005, cLon + 0.0005, this.config)) {
-                    if (cand != null && (cand.type == OsmStructureIndex.StructureType.ROAD
+                    if (cand != null && !cand.tunnel && !cand.underground
+                            && (cand.type == OsmStructureIndex.StructureType.ROAD
                                 || cand.type == OsmStructureIndex.StructureType.FOOTWAY
                                 || cand.type == OsmStructureIndex.StructureType.CYCLEWAY)) {
                         mergedRoads.add(cand);
@@ -5724,7 +4794,7 @@ public boolean generateStructuresFromList(
             int backY = stepY - 1;
             if (y == stepY) return stairState;
             if (y == backY) return y == 0 ? floorBlk : backingBlk;
-            if (y >= stepY + 1 && y <= stepY + SurfaceCovers.STAIR_AIR_CLEARANCE) {
+            if (y >= stepY + 1 && y <= stepY + TunnelGeometry.STAIR_AIR_CLEARANCE) {
                 return AIR;
             }
         }
@@ -5781,7 +4851,7 @@ public boolean generateStructuresFromList(
         else if (stepBase == SANDSTONE) blk = Blocks.SANDSTONE_STAIRS;
         else if (stepBase == RED_SANDSTONE) blk = Blocks.RED_SANDSTONE_STAIRS;
         else blk = Blocks.STONE_STAIRS;
-        return SurfaceCovers.makeStairState(blk, uphillFacing);
+        return TunnelGeometry.makeStairState(blk, uphillFacing);
     }
 
     /**
@@ -6024,6 +5094,28 @@ public boolean generateStructuresFromList(
         return out;
     }
 
+    private double boreExitDistanceM(
+            OsmStructureIndex.OsmNode[] pts,
+            boolean fromStart,
+            OsmStructureIndex.OsmStructure connectedTunnel,
+            double rawLen) {
+        if (connectedTunnel == null || pts.length < 2 || rawLen < 0.5) {
+            return 0.0;
+        }
+        double hw = tunnelInnerHalfWidth(connectedTunnel);
+        double maxProbe = Math.min(3.4, rawLen * 0.65);
+        double exitM = 0.0;
+        for (double d = 0.25; d <= maxProbe; d += 0.25) {
+            double target = fromStart ? d : (rawLen - d);
+            double[] ll = pointAtDistanceAlong(pts, target);
+            if (connectedTunnel.distanceToLine(ll[0], ll[1]) <= hw + 0.05) {
+                exitM = d;
+            } else {
+                break;
+            }
+        }
+        return exitM;
+    }
 
     private static double[] pointAtDistanceAlong(
             OsmStructureIndex.OsmNode[] pts, double sTarget) {
@@ -6046,6 +5138,19 @@ public boolean generateStructuresFromList(
         return new double[]{last.lat, last.lon};
     }
 
+    private int tunnelSurfYAtNode(
+            OsmStructureIndex.OsmStructure tun,
+            OsmStructureIndex.OsmNode node,
+            int fallbackY) {
+        if (tun == null || node == null || tun.nodes == null || tun.nodes.length < 2) {
+            return fallbackY;
+        }
+        double[] tc = tunnelChordProfile(tun);
+        double tLen = Math.max(0.5, tc[2]);
+        double[] pr = projectOntoPolyline(tun.nodes, node.lat, node.lon);
+        double frac = Math.max(0.0, Math.min(1.0, pr[1] / tLen));
+        return (int) Math.round(tc[0] + (tc[1] - tc[0]) * frac);
+    }
 
     private double segmentDiagFactor(
             OsmStructureIndex.OsmNode a,
@@ -6085,38 +5190,444 @@ public boolean generateStructuresFromList(
         return nextDist > stairInnerHW - 0.02;
     }
 
+    SubwayStairPlan resolveSubwayStairPlan(
+            OsmStructureIndex.OsmStructure s,
+            List<OsmStructureIndex.OsmStructure> allBuriedTunnels,
+            List<OsmStructureIndex.OsmStructure> surfaceWays) {
+        long key = structureCacheKey(s);
+        if (key != 0L) {
+            SubwayStairPlan cached = subwayStairPlanCache.get(key);
+            if (cached != null) return cached;
+        }
 
+        // Union chunk-local lists with OsmStructureIndex memory cache around both
+        // endpoints so adjacent 16x16 chunks never disagree on tBot / tTop / lowOff / highOff!
+        List<OsmStructureIndex.OsmStructure> endpointTunnels = new ArrayList<>();
+        if (allBuriedTunnels != null) endpointTunnels.addAll(allBuriedTunnels);
+        List<OsmStructureIndex.OsmStructure> endpointSurface = new ArrayList<>();
+        if (surfaceWays != null) endpointSurface.addAll(surfaceWays);
 
-    private int endpointBridgeDeckRise(
-            OsmStructureIndex.OsmNode n,
-            OsmStructureIndex.OsmStructure self,
-            List<OsmStructureIndex.OsmStructure> bridges) {
-        if (n == null || bridges == null) return -1;
-        final double EPS = 6e-6;
-        int best = -1;
-        for (OsmStructureIndex.OsmStructure b : bridges) {
-            if (b.osmId == self.osmId) continue;
-            if (n.lat < b.minLat - EPS || n.lat > b.maxLat + EPS
-                    || n.lon < b.minLon - EPS || n.lon > b.maxLon + EPS) {
-                continue;
-            }
-            for (OsmStructureIndex.OsmNode bn : b.nodes) {
-                if (Math.abs(bn.lat - n.lat) < EPS
-                        && Math.abs(bn.lon - n.lon) < EPS) {
-                    int rise = OsmLayerRules.effectiveBridgeLayer(b.layer) * BRIDGE_HEIGHT;
-                    best = Math.max(best, rise);
-                    break;
+        boolean indexReady = false;
+        if (this.index != null) {
+            try {
+                OsmStructureIndex.OsmNode sn = s.startNode();
+                OsmStructureIndex.OsmNode en = s.endNode();
+                double mnLa = Math.min(sn.lat, en.lat) - 0.0006;
+                double mxLa = Math.max(sn.lat, en.lat) + 0.0006;
+                double mnLo = Math.min(sn.lon, en.lon) - 0.0008;
+                double mxLo = Math.max(sn.lon, en.lon) + 0.0008;
+                indexReady = this.index.areTilesLoaded(mnLa, mxLa, mnLo, mxLo);
+                Set<Long> seenIds = new java.util.HashSet<>();
+                for (OsmStructureIndex.OsmStructure ex : endpointTunnels) {
+                    if (ex != null && ex.osmId != 0L) seenIds.add(ex.osmId);
                 }
+                for (OsmStructureIndex.OsmStructure ex : endpointSurface) {
+                    if (ex != null && ex.osmId != 0L) seenIds.add(ex.osmId);
+                }
+                for (OsmStructureIndex.OsmStructure cand : this.index.getStructuresForChunk(
+                        mnLa, mxLa, mnLo, mxLo, this.config)) {
+                    if (cand == null || cand.indoorUpperLevel) continue;
+                    if (cand.osmId != 0L && !seenIds.add(cand.osmId)) continue;
+                    boolean buried = cand.tunnel || cand.underground
+                        || cand.type == OsmStructureIndex.StructureType.CANAL_TUNNEL;
+                    if (buried) {
+                        if (cand.type == OsmStructureIndex.StructureType.ROAD
+                                || cand.type == OsmStructureIndex.StructureType.FOOTWAY
+                                || cand.type == OsmStructureIndex.StructureType.CYCLEWAY
+                                || cand.type == OsmStructureIndex.StructureType.RAILWAY
+                                || cand.type == OsmStructureIndex.StructureType.CANAL_TUNNEL) {
+                            endpointTunnels.add(cand);
+                        }
+                    } else if (cand.type != OsmStructureIndex.StructureType.BRIDGE
+                            && (cand.type == OsmStructureIndex.StructureType.ROAD
+                                || cand.type == OsmStructureIndex.StructureType.FOOTWAY
+                                || cand.type == OsmStructureIndex.StructureType.CYCLEWAY
+                                || cand.type == OsmStructureIndex.StructureType.RAILWAY)) {
+                        endpointSurface.add(cand);
+                    }
+                }
+            } catch (Exception ignored) {}
+        }
+
+        double[] lb = OsmLayerRules.levelBoundsForDepth(s.layer, s.levelTag);
+        boolean sSurf = touchesMatchingSurfaceWay(s.startNode(), s, endpointSurface);
+        boolean eSurf = touchesMatchingSurfaceWay(s.endNode(), s, endpointSurface);
+        int inclinePref = 0;
+        if (s.inclineTag != null) {
+            String inc = s.inclineTag.trim();
+            if ("up".equalsIgnoreCase(inc)) inclinePref = 1;
+            else if ("down".equalsIgnoreCase(inc)) inclinePref = -1;
+        }
+
+        List<OsmStructureIndex.OsmStructure> sTuns = stairEndWays(
+            s.startNode(), s, sSurf, endpointTunnels, endpointSurface);
+        List<OsmStructureIndex.OsmStructure> eTuns = stairEndWays(
+            s.endNode(), s, eSurf, endpointTunnels, endpointSurface);
+
+        OsmStructureIndex.OsmStructure tStart;
+        OsmStructureIndex.OsmStructure tEnd;
+        int startOff, endOff;
+
+        if (lb != null && lb[0] < 0.0 && lb[1] > lb[0]) {
+            int tagLow = undergroundLevelFloorOffset(lb[0]);
+            int tagHigh = lb[1] < 0.0 ? undergroundLevelFloorOffset(lb[1]) : 0;
+            if (tagLow <= tagHigh) tagLow = tagHigh + 1;
+
+            OsmStructureIndex.OsmStructure tsLow = nearestFloor(sTuns, tagLow);
+            OsmStructureIndex.OsmStructure teLow = nearestFloor(eTuns, tagLow);
+            OsmStructureIndex.OsmStructure tsHigh = tagHigh > 0 ? nearestFloor(sTuns, tagHigh) : null;
+            OsmStructureIndex.OsmStructure teHigh = tagHigh > 0 ? nearestFloor(eTuns, tagHigh) : null;
+
+            int errStartLow = (tsLow != null ? Math.min(8, Math.abs(tunnelFloorOffsetFor(tsLow) - tagLow)) : 6)
+                + (tagHigh == 0 ? (eSurf ? 0 : 4)
+                    : (teHigh != null ? Math.min(8, Math.abs(tunnelFloorOffsetFor(teHigh) - tagHigh)) : 6));
+            int errEndLow = (teLow != null ? Math.min(8, Math.abs(tunnelFloorOffsetFor(teLow) - tagLow)) : 6)
+                + (tagHigh == 0 ? (sSurf ? 0 : 4)
+                    : (tsHigh != null ? Math.min(8, Math.abs(tunnelFloorOffsetFor(tsHigh) - tagHigh)) : 6));
+
+            boolean startIsBot;
+            if (errStartLow != errEndLow) {
+                startIsBot = errStartLow < errEndLow;
+            } else if (inclinePref != 0) {
+                startIsBot = inclinePref > 0;
+            } else if (sSurf != eSurf) {
+                startIsBot = eSurf;
+            } else {
+                startIsBot = tsLow != null || teLow == null;
+            }
+
+            OsmStructureIndex.OsmStructure candBot = startIsBot ? tsLow : teLow;
+            OsmStructureIndex.OsmStructure candTop = startIsBot ? teHigh : tsHigh;
+            OsmStructureIndex.OsmNode nBot = startIsBot ? s.startNode() : s.endNode();
+            OsmStructureIndex.OsmNode nTop = startIsBot ? s.endNode() : s.startNode();
+            int resolvedLow = tagLow;
+            if (candBot != null && (sharesNode(nBot, candBot)
+                    || Math.abs(tunnelFloorOffsetFor(candBot) - tagLow) <= 4)) {
+                resolvedLow = tunnelFloorOffsetFor(candBot);
+            } else {
+                candBot = null;
+            }
+            int resolvedHigh = tagHigh;
+            if (tagHigh > 0) {
+                if (candTop != null && (sharesNode(nTop, candTop)
+                        || Math.abs(tunnelFloorOffsetFor(candTop) - tagHigh) <= 4)) {
+                    resolvedHigh = tunnelFloorOffsetFor(candTop);
+                } else {
+                    candTop = null;
+                }
+            } else {
+                candTop = null;
+            }
+            if (resolvedLow <= resolvedHigh && (candBot == null || candTop == null)) {
+                resolvedLow = resolvedHigh + 1;
+            }
+            tStart = startIsBot ? candBot : candTop;
+            tEnd = startIsBot ? candTop : candBot;
+            startOff = startIsBot ? resolvedLow : resolvedHigh;
+            endOff = startIsBot ? resolvedHigh : resolvedLow;
+        } else {
+            int ownOff = stairOwnFloor(s);
+            if (!sTuns.isEmpty() && !eTuns.isEmpty()
+                    && tunnelFloorOffsetFor(nearestFloor(sTuns, ownOff))
+                        == tunnelFloorOffsetFor(nearestFloor(eTuns, ownOff))) {
+                // Same passage at both ends, but one end only lies close to it: that end goes elsewhere.
+                boolean sJoined = sharesNode(s.startNode(), sTuns.get(0));
+                boolean eJoined = sharesNode(s.endNode(), eTuns.get(0));
+                if (!eJoined && (sJoined || inclinePref >= 0)) eTuns = List.of();
+                else if (!sJoined) sTuns = List.of();
+            }
+            if (!sTuns.isEmpty() && !eTuns.isEmpty()) {
+                OsmStructureIndex.OsmStructure bestS = sTuns.get(0);
+                OsmStructureIndex.OsmStructure bestE = eTuns.get(0);
+                int bestDiff = -1;
+                for (OsmStructureIndex.OsmStructure st : sTuns) {
+                    int so = tunnelFloorOffsetFor(st);
+                    for (OsmStructureIndex.OsmStructure et : eTuns) {
+                        int eo = tunnelFloorOffsetFor(et);
+                        int diff = Math.abs(so - eo);
+                        if (diff > bestDiff) {
+                            bestDiff = diff;
+                            bestS = st;
+                            bestE = et;
+                        }
+                    }
+                }
+                int so = tunnelFloorOffsetFor(bestS);
+                int eo = tunnelFloorOffsetFor(bestE);
+                if (so != eo) {
+                    tStart = bestS;
+                    tEnd = bestE;
+                    startOff = so;
+                    endOff = eo;
+                } else {
+                    // Both ends join passages at one depth: the way between them is level.
+                    int high = (sSurf || eSurf) ? 0 : so;
+                    boolean startIsBot = sSurf && !eSurf ? false
+                        : (eSurf && !sSurf ? true : inclinePref >= 0);
+                    tStart = startIsBot || high > 0 ? bestS : null;
+                    tEnd = startIsBot && high == 0 ? null : bestE;
+                    startOff = startIsBot ? so : high;
+                    endOff = startIsBot ? high : so;
+                }
+            } else if (!sTuns.isEmpty() || !eTuns.isEmpty()) {
+                boolean startHasTun = !sTuns.isEmpty();
+                OsmStructureIndex.OsmStructure tun = nearestFloor(startHasTun ? sTuns : eTuns, ownOff);
+                int tunOff = tunnelFloorOffsetFor(tun);
+                tStart = startHasTun ? tun : null;
+                tEnd = startHasTun ? null : tun;
+                int other = (startHasTun ? eSurf : sSurf) ? 0
+                    : looseStairFloor(startHasTun ? s.endNode() : s.startNode(), s, tun, endpointTunnels);
+                startOff = startHasTun ? tunOff : other;
+                endOff = startHasTun ? other : tunOff;
+            } else {
+                boolean startIsBot = sSurf && !eSurf ? false
+                    : (eSurf && !sSurf ? true : (inclinePref > 0));
+                OsmStructureIndex.OsmNode nTop = startIsBot ? s.endNode() : s.startNode();
+                int high = sSurf || eSurf ? 0 : looseStairFloor(nTop, s, null, endpointTunnels);
+                tStart = null;
+                tEnd = null;
+                startOff = startIsBot ? ownOff : high;
+                endOff = startIsBot ? high : ownOff;
             }
         }
-        return best;
+
+        boolean startIsBottom = startOff >= endOff;
+        int lowOff = Math.max(startOff, endOff);
+        int highOff = Math.min(startOff, endOff);
+        OsmStructureIndex.OsmStructure tBot = startIsBottom ? tStart : tEnd;
+        OsmStructureIndex.OsmStructure tTop = startIsBottom ? tEnd : tStart;
+
+        SubwayStairPlan plan = new SubwayStairPlan(tBot, tTop, lowOff, highOff, startIsBottom);
+        if (key != 0L && (indexReady || (tBot != null && (highOff == 0 || tTop != null)))) {
+            if (subwayStairPlanCache.size() > 8192) subwayStairPlanCache.clear();
+            subwayStairPlanCache.put(key, plan);
+        }
+        return plan;
+    }
+
+    /** How far a flight's climb may reach into the passage at each end; more would leave a 2-block step. */
+    private static final double STAIR_EDGE_M = 0.8;
+
+    private boolean placeSubwayStairsWay(
+            ChunkAccess chunk,
+            BlockPos.MutableBlockPos pos,
+            int bx, int bz,
+            int tunnelSurfY,
+            boolean waterAbove,
+            OsmStructureIndex.OsmStructure s,
+            double innerHW,
+            double collar,
+            double lat, double lon,
+            List<OsmStructureIndex.OsmStructure> allBuriedTunnels,
+            List<OsmStructureIndex.OsmStructure> surfaceWays) {
+        if (s.nodes == null || s.nodes.length < 2) return false;
+
+        SubwayStairPlan plan = resolveSubwayStairPlan(s, allBuriedTunnels, surfaceWays);
+        OsmStructureIndex.OsmStructure tBot = plan.tBot();
+        OsmStructureIndex.OsmStructure tTop = plan.tTop();
+        int lowOff = plan.lowOff();
+        int highOff = plan.highOff();
+        boolean startIsBottom = plan.startIsBot();
+        double[] chord = tunnelChordProfile(s);
+        boolean levelLink = lowOff == highOff;
+        if (levelLink && startIsBottom != (chord[0] <= chord[1])) {
+            startIsBottom = !startIsBottom;
+            OsmStructureIndex.OsmStructure swap = tBot;
+            tBot = tTop;
+            tTop = swap;
+        }
+
+        OsmStructureIndex.OsmNode[] rawPts = orientAndExtendPolyline(
+            s.nodes, startIsBottom, 0.0, 0.0);
+        double rawLen = Math.max(0.5, chord[2]);
+        double botClearM = boreExitDistanceM(rawPts, true, tBot, rawLen);
+        double topClearM = boreExitDistanceM(rawPts, false, tTop, rawLen);
+
+        // Lock fixed endpoint elevations (bottomY, topY) across the entire flight
+        // so surface terrain slope never adds +1 onto +1 to create +2 step cliffs!
+        OsmStructureIndex.OsmNode botNode = startIsBottom ? s.startNode() : s.endNode();
+        OsmStructureIndex.OsmNode topNode = startIsBottom ? s.endNode() : s.startNode();
+        int botChordY = (int) Math.round(startIsBottom ? chord[0] : chord[1]);
+        int topChordY = (int) Math.round(startIsBottom ? chord[1] : chord[0]);
+
+        double[] rawProjForDrop = projectOntoPolyline(rawPts, lat, lon);
+        double localFrac = rawLen > 0.01
+            ? Math.max(0.0, Math.min(1.0,
+                (startIsBottom ? rawProjForDrop[1] : (rawLen - rawProjForDrop[1])) / rawLen))
+            : 0.5;
+        int chordY = (int) Math.round(chord[0] + (chord[1] - chord[0]) * localFrac);
+        int refSurfY = TunnelGeometry.computeReferenceSurfaceY(tunnelSurfY, chordY);
+        int localRiverDrop = Math.max(0, chordY - refSurfY);
+
+        int botDatumY = (tBot != null ? tunnelSurfYAtNode(tBot, botNode, botChordY) : botChordY)
+            - localRiverDrop;
+        int topDatumY = (tTop != null ? tunnelSurfYAtNode(tTop, topNode, topChordY) : topChordY)
+            - localRiverDrop;
+        int bottomY = botDatumY - lowOff;
+        int topY = Math.max(bottomY + (levelLink ? 0 : 1), topDatumY - highOff);
+        int actualRise = topY - bottomY;
+
+        // A flight needs one block of run per block of rise. Its first step may stand right at the
+        // edge of the lower passage and its last right at the edge of the upper one, which saves up
+        // to STAIR_EDGE_M at each end.
+        // Only stairs that are shorter than that use an out-and-back U-turn stairwell + parallel
+        // return gallery sized to the full actualRise (up to 48m, within OVERLAP_MARGIN): the loop
+        // leaves the stair's own place on the map and can cut through the passages around it.
+        double run = rawLen - botClearM - topClearM;
+        boolean useReturnGallery = (highOff > 0 && actualRise >= 3
+            && run < actualRise - 2.0 * STAIR_EDGE_M);
+        double edgeM = highOff > 0 && !useReturnGallery
+            ? Math.max(0.0, Math.min(STAIR_EDGE_M, (actualRise - run) / 2.0))
+            : 0.0;
+        double extendBotM = useReturnGallery
+            ? Math.min(48.0, 2.4 + actualRise + 4.4)
+            : 0.0;
+        double extendTopM = (!useReturnGallery && highOff == 0 && (rawLen - botClearM) < actualRise + 1.5)
+            ? Math.min(40.0, (actualRise + 1.5) - (rawLen - botClearM))
+            : 0.0;
+
+        OsmStructureIndex.OsmNode[] pts = (extendBotM > 0.05 || extendTopM > 0.05)
+            ? orientAndExtendPolyline(s.nodes, startIsBottom, extendBotM, extendTopM)
+            : rawPts;
+
+        double[] proj = projectOntoPolyline(pts, lat, lon);
+        double dist = proj[0];
+        double signedDist = proj[4];
+        int segIdx = Math.min(pts.length - 2, Math.max(0, (int) proj[3]));
+        double diagFactor = segmentDiagFactor(pts[segIdx], pts[segIdx + 1]);
+        double stairInnerHW = innerHW + 0.90 * diagFactor;
+
+        if (!useReturnGallery) {
+            if (dist > stairInnerHW + collar + 0.15) return false;
+        } else {
+            if (signedDist < -(stairInnerHW + collar + 0.15)
+                    || signedDist > (stairInnerHW + 3.95)) {
+                return false;
+            }
+        }
+
+        double sAlong = proj[1];
+        double effLen = Math.max(1.0, proj[2]);
+
+        if (s.osmId != 0 && tunnelShapeLogged.add(s.osmId)) {
+            LOGGER.info("TUNNEL SHAPE: {} '{}' -> SUBWAY_STAIRS "
+                + "(layer={}, level={}, lowOff={}b, highOff={}b, rise={}b, rawLen={}m, effLen={}m, escalator={})",
+                s.osmId, s.name != null ? s.name : "?",
+                s.layer, s.levelTag, lowOff, highOff, actualRise,
+                (int) Math.round(rawLen), (int) Math.round(effLen), s.escalator);
+        }
+
+        if (useReturnGallery) {
+            // Probe exact distance from s = extendBotM toward 0 where pts exits tBot's bore
+            double botExitExtM = 0.0;
+            if (tBot != null) {
+                double hwBot = tunnelInnerHalfWidth(tBot);
+                for (double d = 0.25; d <= 3.8; d += 0.25) {
+                    double[] ll = pointAtDistanceAlong(pts, Math.max(0.0, extendBotM - d));
+                    if (tBot.distanceToLine(ll[0], ll[1]) <= hwBot + 0.05) {
+                        botExitExtM = d;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            double sTurnEnd = 2.4;
+            double sClimbStart = Math.max(sTurnEnd + 1.0, extendBotM - botExitExtM);
+            double topCrossEnd = tTop != null
+                ? (effLen - Math.max(0.0, topClearM - 0.65))
+                : effLen;
+            double topCrossStart = Math.max(sClimbStart + 0.85, topCrossEnd - 2.6);
+
+            // 1. Far turnaround landing (sAlong <= sTurnEnd) or top crossover into tTop:
+            //    open full-width landing at topY across both lanes.
+            if (sAlong <= sTurnEnd || (sAlong >= topCrossStart && sAlong <= topCrossEnd)) {
+                TunnelGeometry.placeSubwayReturnGalleryColumn(
+                    osmTunnelWriter(chunk, pos, bx, bz),
+                    signedDist, stairInnerHW, (int) Math.round(sAlong),
+                    refSurfY, topY, true, s.escalator, waterAbove);
+                return false;
+            }
+
+            // 2. Parallel side return gallery at topY (strictly above tBot's bore)
+            if (signedDist > stairInnerHW && sAlong <= topCrossEnd) {
+                TunnelGeometry.placeSubwayReturnGalleryColumn(
+                    osmTunnelWriter(chunk, pos, bx, bz),
+                    signedDist, stairInnerHW, (int) Math.round(sAlong),
+                    refSurfY, topY, false, s.escalator, waterAbove);
+            }
+
+            // 3. Main ascending <=1:1 stair flight from sClimbStart (bottomY) -> sTurnEnd (topY),
+            //    extending 0.65m into tBot's wall collar at bottomY so the doorway punches cleanly!
+            if (dist <= stairInnerHW + collar + 0.15 && sAlong <= sClimbStart + 0.65) {
+                double climbLen = Math.max(1.0, sClimbStart - sTurnEnd);
+                double u = Math.max(0.0, Math.min(1.0, (sClimbStart - sAlong) / climbLen));
+                double exactY = bottomY + actualRise * u;
+                double stepDelta = Math.min(1.0, (double) actualRise / climbLen);
+                int lowInt = (int) Math.floor(Math.max(bottomY, exactY - 0.5 * stepDelta) + 1e-6);
+                int highInt = (int) Math.floor(Math.min(topY, exactY + 0.5 * stepDelta) + 1e-6);
+                boolean directionalStair = highInt > lowInt;
+                int stepFloorY = directionalStair ? highInt : lowInt;
+
+                Direction uphillDir = worldDirectionFromGeo(
+                    pts[segIdx + 1].lat, pts[segIdx + 1].lon,
+                    pts[segIdx].lat, pts[segIdx].lon);
+                if (directionalStair && diagFactor > 0.15 && dist <= stairInnerHW
+                        && isForwardStepBlockedBySideWall(pts, bx, bz, uphillDir, stairInnerHW)) {
+                    directionalStair = false;
+                    stepFloorY = lowInt;
+                }
+
+                TunnelGeometry.placeSubwayStairsColumn(
+                    osmTunnelWriter(chunk, pos, bx, bz),
+                    dist, stairInnerHW, (int) Math.round(sAlong),
+                    refSurfY, stepFloorY, waterAbove,
+                    uphillDir, directionalStair, s.escalator, false);
+            }
+            return false;
+        }
+
+        // Standard inline staircase: keep connected bores clear
+        if (tBot != null && sAlong < botClearM - 0.35) {
+            return false;
+        }
+        if (tTop != null && sAlong > (effLen - topClearM + 0.35)) {
+            return false;
+        }
+
+        double climbStart = botClearM - edgeM;
+        double climbEnd = Math.max(climbStart + 1.0, effLen - topClearM + edgeM);
+        double climbLen = Math.max(1.0, climbEnd - climbStart);
+        double u = Math.max(0.0, Math.min(1.0, (sAlong - climbStart) / climbLen));
+        double exactY = bottomY + actualRise * u;
+        double stepDelta = Math.min(1.0, (double) actualRise / climbLen);
+        int lowInt = (int) Math.floor(Math.max(bottomY, exactY - 0.5 * stepDelta) + 1e-6);
+        int highInt = (int) Math.floor(Math.min(topY, exactY + 0.5 * stepDelta) + 1e-6);
+        boolean directionalStair = highInt > lowInt;
+        int stepFloorY = directionalStair ? highInt : lowInt;
+
+        Direction uphillDir = worldDirectionFromGeo(
+            pts[segIdx].lat, pts[segIdx].lon,
+            pts[segIdx + 1].lat, pts[segIdx + 1].lon);
+        if (directionalStair && diagFactor > 0.15 && dist <= stairInnerHW
+                && isForwardStepBlockedBySideWall(pts, bx, bz, uphillDir, stairInnerHW)) {
+            directionalStair = false;
+            stepFloorY = lowInt;
+        }
+
+        TunnelGeometry.placeSubwayStairsColumn(
+            osmTunnelWriter(chunk, pos, bx, bz),
+            dist, stairInnerHW, (int) Math.round(sAlong),
+            refSurfY, stepFloorY, waterAbove,
+            uphillDir, directionalStair, s.escalator, false);
+
+        return !waterAbove && stepFloorY <= refSurfY
+            && stepFloorY + TunnelGeometry.STAIR_AIR_CLEARANCE + 1 >= refSurfY;
     }
 
     /**
-     * Places above-ground {@code highway=steps} across all 3 surface/elevated regimes,
+     * Places above-ground {@code highway=steps} across both surface/elevated regimes,
      * always enforcing 4 full blocks of open air clearance ({@code stepY + 1 .. stepY + 4}):
      * <ol>
-     *   <li>Footbridge stairs connecting ground to an elevated {@code BRIDGE} deck;</li>
      *   <li>Multi-level stairs &amp; escalators ({@code level=0;1}, {@code level=1;2}, etc.);</li>
      *   <li>Outdoor sloped hillside / plaza / monument steps.</li>
      * </ol>
@@ -6131,12 +5642,14 @@ public boolean generateStructuresFromList(
             List<OsmStructureIndex.OsmStructure> bridges,
             List<OsmStructureIndex.OsmStructure> surfaceWays,
             double lat, double lon) {
-        if (s.indoorUpperLevel) return;
+        if (s.tunnel || s.underground || s.indoorUpperLevel) return;
         if (s.nodes == null || s.nodes.length < 2) return;
+        OsmBridgeBuilder.Chunk spans = activeChunkBridges.get();
+        if (spans != null && spans.owns(s)) return;
 
         int sy = (solidYs != null && lx >= 0 && lx < 16 && lz >= 0 && lz < 16)
             ? solidYs[lx][lz]
-            : findSolidGround(chunk, pos, bx, bz, tdf.classify(bx, bz).surfaceY);
+            : rampY(bx, bz, findSolidGround(chunk, pos, bx, bz, tdf.classify(bx, bz).surfaceY));
         int maxY = chunk.getMaxBuildHeight() - 2;
         int minY = chunk.getMinBuildHeight() + 2;
 
@@ -6145,24 +5658,13 @@ public boolean generateStructuresFromList(
             : (s.escalator ? 1.2 : 1.3);
         double hw = baseHW * config.roadWidthScale;
 
-        int bStartRise = endpointBridgeDeckRise(s.startNode(), s, bridges);
-        int bEndRise = endpointBridgeDeckRise(s.endNode(), s, bridges);
         double[] lb = OsmLayerRules.parseLevelBounds(s.levelTag);
         boolean hasLevelSpan = lb != null && (lb[1] - lb[0]) >= 0.45 && lb[1] > 0.0;
-        boolean hasBridgeEnd = bStartRise > 0 || bEndRise > 0;
 
-        // ── Regimes 1 & 2: Elevated Footbridge Stairs & Multi-Level Floor-to-Floor Stairs ──
-        if (hasBridgeEnd || hasLevelSpan) {
+        // ── Regime 1: Multi-Level Floor-to-Floor Stairs (stairs up to a bridge: OsmBridgeBuilder) ──
+        if (hasLevelSpan) {
             int startRise, endRise;
-            if (hasBridgeEnd) {
-                startRise = Math.max(0, bStartRise);
-                endRise = Math.max(0, bEndRise);
-                if (startRise == endRise) {
-                    boolean up = s.inclineTag == null
-                        || !"down".equalsIgnoreCase(s.inclineTag.trim());
-                    if (up) startRise = 0; else endRise = 0;
-                }
-            } else {
+            {
                 int lowRise = Math.max(0, (int) Math.round(lb[0] * FLOOR_HEIGHT));
                 int highRise = Math.max(lowRise + 2, (int) Math.round(lb[1] * FLOOR_HEIGHT));
                 boolean sSurf = lowRise == 0
@@ -6247,7 +5749,7 @@ public boolean generateStructuresFromList(
             BlockState baseMat = selectOutdoorStepBase(s);
             BlockState tread = directionalStair
                 ? (s.escalator
-                    ? SurfaceCovers.makeStairState(Blocks.POLISHED_ANDESITE_STAIRS, uphillDir)
+                    ? TunnelGeometry.makeStairState(Blocks.POLISHED_ANDESITE_STAIRS, uphillDir)
                     : stepStairState(baseMat, uphillDir))
                 : (s.escalator ? POLISHED_ANDESITE : baseMat);
             pos.set(bx, stepY, bz);
@@ -6255,7 +5757,7 @@ public boolean generateStructuresFromList(
 
             // 4 full blocks of open air clearance above every step (punches upper floor slabs cleanly)
             for (int y = stepY + 1;
-                    y <= Math.min(maxY, stepY + SurfaceCovers.STAIR_AIR_CLEARANCE);
+                    y <= Math.min(maxY, stepY + TunnelGeometry.STAIR_AIR_CLEARANCE);
                     y++) {
                 pos.set(bx, y, bz);
                 BlockState cur = chunk.getBlockState(pos);
@@ -6266,7 +5768,7 @@ public boolean generateStructuresFromList(
             return;
         }
 
-        // ── Regime 3: Outdoor Hillside / Park / Monument Steps ──
+        // ── Regime 2: Outdoor Hillside / Park / Monument Steps ──
         double limit = s.tunnelShape == TunnelShape.AVALANCHE_GALLERY ? hw + 1.1 : hw + 0.8;
         double[] rawProj = projectOntoPolyline(s.nodes, lat, lon);
         double dist = rawProj[0];
@@ -6339,7 +5841,7 @@ public boolean generateStructuresFromList(
             carveBuildingPassage(chunk, pos, bx, bz, sy, dist, hw, bridges, lat, lon);
         } else {
             // 4 full blocks of open air clearance above outdoor steps
-            clearSafe(chunk, pos, bx, bz, sy, SurfaceCovers.STAIR_AIR_CLEARANCE);
+            clearSafe(chunk, pos, bx, bz, sy, TunnelGeometry.STAIR_AIR_CLEARANCE);
         }
         applyAvalancheGalleryIfNeeded(chunk, pos, bx, bz, sy, s, lat, lon, hw, false);
     }
@@ -6367,7 +5869,7 @@ public boolean generateStructuresFromList(
             OsmStructureIndex.OsmStructure s,
             List<OsmStructureIndex.OsmStructure> bridges,
             double lat,double lon){
-        if(s.indoorUpperLevel)
+        if(s.tunnel||s.underground||s.indoorUpperLevel)
             return;
         double baseHW=s.buildingPassage
             ?Math.max(1.5,s.explicitWidth>0
@@ -6942,7 +6444,7 @@ public boolean generateStructuresFromList(
         }
         if (roads != null) {
             for (OsmStructureIndex.OsmStructure r : roads) {
-                if (r.indoorUpperLevel) continue;
+                if (r.tunnel || r.underground || r.indoorUpperLevel) continue;
                 if (r.type != OsmStructureIndex.StructureType.ROAD) continue;
                 double hw = roadHWFor(r) * config.roadWidthScale;
                 if (r.distanceToLine(cLat, cLon) <= hw - 0.30) {
@@ -6965,7 +6467,7 @@ public boolean generateStructuresFromList(
         OsmStructureIndex.OsmStructure crossingRoad = null;
         double bestDist = Double.MAX_VALUE;
         for (OsmStructureIndex.OsmStructure r : roads) {
-            if (r.indoorUpperLevel) continue;
+            if (r.tunnel || r.underground || r.indoorUpperLevel) continue;
             if (r.type != OsmStructureIndex.StructureType.ROAD) continue;
             double hw = roadHWFor(r) * config.roadWidthScale;
             double d = r.distanceToLine(n.lat, n.lon);
@@ -7182,6 +6684,7 @@ public boolean generateStructuresFromList(
             targetBz = curb[1];
         } else if ("rail_switch".equalsIgnoreCase(rule.subType()) && railways != null) {
             for (OsmStructureIndex.OsmStructure rw : railways) {
+                if (rw.tunnel || rw.underground) continue;
                 if (rw.distanceToLine(n.lat, n.lon) < 0.85) {
                     double[] tan = wayUnitTangentWorld(rw, n.lat, n.lon);
                     targetBx = (int) Math.floor(rawX - tan[1] * 1.35);
@@ -7210,7 +6713,7 @@ public boolean generateStructuresFromList(
 
         if (rule.avoidRoadCarriageway() && !rule.snapToRoadsideCurb() && roads != null) {
             for (OsmStructureIndex.OsmStructure r : roads) {
-                if (r.indoorUpperLevel) continue;
+                if (r.tunnel || r.underground || r.indoorUpperLevel) continue;
                 if (r.type != OsmStructureIndex.StructureType.ROAD) continue;
                 double hw = roadHWFor(r) * config.roadWidthScale;
                 if (r.distanceToLine(lat, lon) <= hw - 0.35) {
@@ -7220,6 +6723,7 @@ public boolean generateStructuresFromList(
         }
         if (!rule.allowOnRailway() && railways != null) {
             for (OsmStructureIndex.OsmStructure r : railways) {
+                if (r.tunnel || r.underground) continue;
                 if (r.distanceToLine(lat, lon) <= 1.2) return;
             }
         }
@@ -7320,6 +6824,7 @@ public boolean generateStructuresFromList(
             int bx,int bz,int sy,int waterY,
             OsmStructureIndex.OsmStructure s,
             double lat,double lon){
+        if(OsmBridgeBuilder.SUPPORT.equals(s.subType))return;
         boolean stone=s.subType!=null
             &&!s.subType.equals("pier");
         double hw=s.explicitWidth>0
@@ -7779,7 +7284,7 @@ public boolean generateStructuresFromList(
             int bx,int bz,int sy,
             OsmStructureIndex.OsmStructure s,
             double lat,double lon){
-        if(s.indoorUpperLevel)return;
+        if(s.underground||s.indoorUpperLevel)return;
         boolean inside=s.isArea&&s.nodes.length>=3
             ?s.containsPoint(lat,lon)
             :s.distanceToLine(lat,lon)

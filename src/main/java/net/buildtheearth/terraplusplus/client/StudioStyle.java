@@ -24,7 +24,7 @@ final class StudioStyle {
             };
             case "RAILWAY","PLATFORM" -> 4;
             case "FOOTWAY","CYCLEWAY" -> 2;
-            case "BURIED_WATERWAY" -> 5;
+            case "CANAL_TUNNEL" -> 5;
             default -> 0;
         };
         if(fallback==0)return 0;

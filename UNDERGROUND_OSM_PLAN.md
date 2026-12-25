@@ -1,4 +1,6 @@
 # Terra3 — OSM underground implementation and verification plan
+> **2026-12-22:** the owner asked for the old Terra3 underground code back, and it is back. This plan describes the newer code that was taken out. The `Underground*` classes and checks it names no longer exist. Its layer-first depth rule applies again since 2026-12-23, now in the old code. See `CURRENT_HANDOFF.md`.
+
 Base: e99a8bf. Source prototype, not a verified Forge release.
 
 ## Latest build and save evidence (2026-12-16)

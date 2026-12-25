@@ -182,17 +182,6 @@ public class TerraDensityFunctions {
     }
 
     private volatile WaterBodyQuerySource waterBodyQuery = null;
-    /** Memory-only water profile; classify() alone does not include inland riverbeds. */
-    public int undergroundBedY(double lat,double lon,int fallback){
-        var source=waterBodyQuery;
-        if(source==null)return fallback;
-        double elevation=getElevationInterpolated(lat,lon);
-        if(!Double.isFinite(elevation))return fallback;
-        WaterBodyInfo water=source.query(lat,lon,elevation);
-        if(water==null || !water.isWater)return fallback;
-        int top=water.waterSurfaceY>0?water.waterSurfaceY:elevMetersToSurfaceY(elevation,true);
-        return Math.min(fallback,top-Math.max(2,water.profileDepthBlocks()));
-    }
     public void setWaterBodyQuerySource(WaterBodyQuerySource src) {
         this.waterBodyQuery = src;
     }

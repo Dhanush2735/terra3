@@ -29,10 +29,8 @@ record StudioPassage(List<Span> spans,double low,double high,double wall,boolean
         }
         XY side(XY p,double factor){return new XY(p.x()+nx*factor,p.y()+ny*factor);}
     }
-    static StudioPassage make(XY[] points,double width,double floor,String type,Map<String,String> tags){
-        double[] flight=StudioDepth.flight(tags);
-        double a=flight==null?floor:flight[0],b=flight==null?floor:flight[1];
-        double wall=switch(type){case "ROAD","RAILWAY"->5;case "PLATFORM"->.5;case "BURIED_WATERWAY"->2;default->3;};
+    static StudioPassage make(XY[] points,double width,double a,double b,String type){
+        double wall=switch(type){case "ROAD","RAILWAY","CANAL_TUNNEL"->5;default->3;};
         double[] length=new double[points.length];
         for(int i=1;i<points.length;i++)length[i]=length[i-1]+Math.hypot(points[i].x()-points[i-1].x(),points[i].y()-points[i-1].y());
         var spans=new ArrayList<Span>();double total=length[length.length-1];

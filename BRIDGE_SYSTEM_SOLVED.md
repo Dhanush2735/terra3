@@ -1,3 +1,5 @@
+> **Replaced on 2026-12-24 by `BRIDGE_RULES.md`** for everything about bridges. Kept as history.
+
 # Bridge System — Full Pass
 
 All bridge defects found via real Hyderabad Metro OSM data (runs 6-7 +
