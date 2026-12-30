@@ -1,6 +1,0 @@
-[21Dec2026 19:26:26.096] [main/INFO] [Terra++Density/]: BTE projection loaded: ScaleProjectionTransform
-[21Dec2026 19:26:26.101] [main/INFO] [Terra++Cache/]: CACHE ROOT: /home/user/terra3/terra_cache (via user.dir (FMLPaths.GAMEDIR null), cwd was /home/user/terra3)
-[21Dec2026 19:26:26.106] [main/INFO] [Terra++Cache/]: CACHE MARKER: FRESH ? no marker from a previous session. Either first run ever at this root, or something wipes terra_cache between sessions.
-[21Dec2026 19:26:26.119] [main/INFO] [Terra++Density/]: TerraDensityFunctions: zoom=15 projection=true coastLand=2.0m coastOcean=-1.0m snap=1.0m universe=prime
-[21Dec2026 19:26:26.166] [main/INFO] [Terra++Struct/Gen/]: [TerraStruct] PLACING chunk [0,0] structures=2
-[21Dec2026 19:26:26.244] [main/INFO] [Terra++Struct/Gen/]: [TerraStruct] PLACING chunk [1,0] structures=2
