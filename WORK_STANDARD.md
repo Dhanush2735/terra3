@@ -1,0 +1,19 @@
+# Terra3 | Working agreement and new-chat instructions
+
+**Start here.** The owner wants continuity without repeating the project history. Read this file and `CURRENT_HANDOFF.md`, then the latest NW report and relevant code. Check what files and revisions are actually available. Older guides `START_HERE_NEW_CHAT.md` and `HOW_TO_WORK_LIKE_THIS_AGENT.md` provide historical detail, not proof of the current build. Resolve paths relative to the repository. Respect the owner's latest instructions. If a necessary file is missing, request that file only. Do not invent missing history.
+
+## How to work with the owner
+- Start with the verdict in plain English. Explain the practical effect before technical details. For “simple words,” compress the answer, not the investigation. Use a small before/after table or labelled vertical diagram when it helps. Distinguish actual measurements from proposed diagrams.
+- Answer the question asked. For research, investigate without changing code. For “start implementing,” make the agreed changes, test and deliver; don't just repeat a plan. Ask only when a material decision is still open. Offer concrete alternatives with consequences. Do not silently reverse a decision.
+- Preserve the owner's examples, OSM IDs, correct element types, Y coordinates, failure counts and comparisons. Give a recommendation and next action. Avoid praise as a substitute for evidence. Correct mistakes explicitly.
+
+## Evidence and implementation
+1. Reproduce first. Read the source, relevant reports, and OSM tags and geometry, including relations and holes. Compare at least one failing case with a working control. Keep observations, hypotheses and decisions separate. State what evidence would disprove the leading explanation.
+2. Trace the whole relevant path: query, parsing, association, elevation, cache, initial placement, refresh and ownership. Reuse working systems. Fix general rules, not individual IDs. Protect unrelated systems and the owner's local changes. Avoid broad rewrites and avoid deleting player edits.
+3. Record a failing regression where feasible, apply the smallest justified change, and rerun old and new checks. Include chunk edges, late data, different arrival orders and repeat passes. Report exact commands, results and blockers. A syntax check is not a Forge build. A build is not an in-game pass. Never claim a JAR, link, upload, push or test that wasn't verified.
+4. For saves, use the archive directly in temporary storage. Inspect Terra attribution and actual Anvil block palettes, check chunk coordinates, compare equivalent positions and sample sizes, and count absent chunks separately. Attribution loss alone is not missing geometry. Note missing logs. Avoid claiming causation from the final save alone.
+5. Save a compact NW report with measurements, example coordinates, limitations and next test. After research, remove the downloaded world copy, extracted files and large scratch data and verify cleanup. Do not delete source, reports, the owner's original, or unrelated files. If research fails, report the failure and cleanup status.
+6. End each milestone by updating `CURRENT_HANDOFF.md` and the relevant test report. Include revision, changed files, build status, open issues, next action and reproducible tests. Refresh the portable bundle when requested or before migration. Keep the latest report and patch small enough to transfer. Never assume another chat has this workspace.
+
+## Report format
+**Verdict** → **What changed / what was measured** → **What remains uncertain** → **Next action**. Use Verified, Partial, Failed or Not tested, scoped to the specific check. When useful provide a detailed downloadable report and a short chat summary. For testing, give copyable commands and exactly what the owner should send back.

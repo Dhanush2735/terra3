@@ -1,0 +1,442 @@
+{
+  "_comment": "Terra++ OSM Tag & Node -> Minecraft Block rules. Edit freely and run '/terraosm reload' in-game.",
+  "configVersion": 4,
+  "tagBlockOverrides": [
+    {
+      "role": "road_surface",
+      "match": {
+        "surface": "sett|granite_sett"
+      },
+      "block": "minecraft:deepslate_tiles"
+    },
+    {
+      "role": "road_surface",
+      "match": {
+        "surface": "cobblestone|unhewn_cobblestone"
+      },
+      "block": "minecraft:cobblestone"
+    },
+    {
+      "role": "road_surface",
+      "match": {
+        "surface": "bricks|brick|brick_weave"
+      },
+      "block": "minecraft:bricks"
+    },
+    {
+      "role": "road_surface",
+      "match": {
+        "surface": "paving_stones|slabs"
+      },
+      "block": "minecraft:stone_bricks"
+    },
+    {
+      "role": "road_surface",
+      "match": {
+        "surface": "concrete|concrete:plates|concrete:lanes"
+      },
+      "block": "minecraft:light_gray_concrete"
+    },
+    {
+      "role": "road_surface",
+      "match": {
+        "surface": "compacted|fine_gravel|pebblestone|gravel"
+      },
+      "block": "minecraft:gravel"
+    },
+    {
+      "role": "road_surface",
+      "match": {
+        "surface": "dirt|earth|ground|unpaved|mud"
+      },
+      "block": "minecraft:coarse_dirt"
+    },
+    {
+      "role": "road_surface",
+      "match": {
+        "surface": "wood"
+      },
+      "block": "minecraft:spruce_planks"
+    },
+    {
+      "role": "road_surface",
+      "match": {
+        "surface": "red_asphalt|tartan|clay"
+      },
+      "block": "minecraft:red_terracotta"
+    },
+    {
+      "role": "road_surface",
+      "match": {
+        "surface": "sand"
+      },
+      "block": "minecraft:sand"
+    },
+    {
+      "role": "footway_surface",
+      "match": {
+        "tactile_paving": "yes"
+      },
+      "block": "minecraft:yellow_concrete"
+    },
+    {
+      "role": "footway_surface",
+      "match": {
+        "surface": "sett|granite_sett"
+      },
+      "block": "minecraft:deepslate_tiles"
+    },
+    {
+      "role": "footway_surface",
+      "match": {
+        "surface": "cobblestone|unhewn_cobblestone"
+      },
+      "block": "minecraft:cobblestone"
+    },
+    {
+      "role": "footway_surface",
+      "match": {
+        "surface": "bricks|brick|brick_weave"
+      },
+      "block": "minecraft:bricks"
+    },
+    {
+      "role": "footway_surface",
+      "match": {
+        "surface": "paving_stones|slabs"
+      },
+      "block": "minecraft:stone_bricks"
+    },
+    {
+      "role": "footway_surface",
+      "match": {
+        "surface": "concrete"
+      },
+      "block": "minecraft:light_gray_concrete"
+    },
+    {
+      "role": "footway_surface",
+      "match": {
+        "surface": "gravel|fine_gravel|compacted|pebblestone"
+      },
+      "block": "minecraft:gravel"
+    },
+    {
+      "role": "footway_surface",
+      "match": {
+        "surface": "wood"
+      },
+      "block": "minecraft:spruce_planks"
+    },
+    {
+      "role": "building_wall",
+      "match": {
+        "building:material": "sandstone|limestone"
+      },
+      "block": "minecraft:smooth_sandstone"
+    },
+    {
+      "role": "building_wall",
+      "match": {
+        "building:material": "red_sandstone"
+      },
+      "block": "minecraft:smooth_red_sandstone"
+    },
+    {
+      "role": "building_wall",
+      "match": {
+        "building:material": "marble"
+      },
+      "block": "minecraft:quartz_block"
+    },
+    {
+      "role": "building_wall",
+      "match": {
+        "building:material": "granite"
+      },
+      "block": "minecraft:polished_granite"
+    },
+    {
+      "role": "building_wall",
+      "match": {
+        "building:material": "mud|adobe|rammed_earth"
+      },
+      "block": "minecraft:mud_bricks"
+    },
+    {
+      "role": "building_wall",
+      "match": {
+        "building:material": "glass|mirror"
+      },
+      "block": "minecraft:light_blue_stained_glass"
+    },
+    {
+      "role": "building_wall",
+      "match": {
+        "building:material": "brick|bricks"
+      },
+      "block": "minecraft:bricks",
+      "respectBuildingColour": true
+    },
+    {
+      "role": "building_wall",
+      "match": {
+        "building:material": "stone"
+      },
+      "block": "minecraft:stone_bricks",
+      "respectBuildingColour": true
+    },
+    {
+      "role": "building_wall",
+      "match": {
+        "building:material": "plaster|stucco|render"
+      },
+      "block": "minecraft:calcite",
+      "respectBuildingColour": true
+    },
+    {
+      "role": "building_wall",
+      "match": {
+        "building:material": "wood|timber_framing"
+      },
+      "block": "minecraft:oak_planks",
+      "respectBuildingColour": true
+    },
+    {
+      "role": "building_wall",
+      "match": {
+        "building:material": "metal|steel"
+      },
+      "block": "minecraft:iron_block",
+      "respectBuildingColour": true
+    },
+    {
+      "role": "building_roof",
+      "match": {
+        "roof:material": "copper"
+      },
+      "block": "minecraft:oxidized_copper"
+    },
+    {
+      "role": "building_roof",
+      "match": {
+        "roof:material": "glass"
+      },
+      "block": "minecraft:glass"
+    },
+    {
+      "role": "building_roof",
+      "match": {
+        "roof:material": "slate"
+      },
+      "block": "minecraft:deepslate_tiles"
+    },
+    {
+      "role": "building_roof",
+      "match": {
+        "roof:material": "roof_tiles|tiles|terracotta|clay_tiles"
+      },
+      "block": "minecraft:bricks"
+    },
+    {
+      "role": "building_roof",
+      "match": {
+        "roof:material": "metal|zinc|lead|tin|steel|aluminium"
+      },
+      "block": "minecraft:polished_andesite"
+    },
+    {
+      "role": "building_roof",
+      "match": {
+        "roof:material": "wood|wood_shingles"
+      },
+      "block": "minecraft:spruce_planks"
+    },
+    {
+      "role": "building_roof",
+      "match": {
+        "roof:material": "thatch|grass"
+      },
+      "block": "minecraft:hay_block"
+    },
+    {
+      "role": "tunnel_wall",
+      "match": {
+        "material": "brick|bricks"
+      },
+      "block": "minecraft:bricks"
+    }
+  ],
+  "nodePrefabs": [
+    {
+      "id": "traffic_signals",
+      "match": {
+        "highway": "traffic_signals"
+      },
+      "blocks": [
+        "minecraft:polished_blackstone_wall",
+        "minecraft:iron_bars",
+        "minecraft:redstone_lamp"
+      ],
+      "allowOnRailway": false,
+      "avoidRoadCarriageway": true,
+      "snapToRoadsideCurb": true
+    },
+    {
+      "id": "bench",
+      "match": {
+        "amenity": "bench"
+      },
+      "blocks": [
+        "minecraft:spruce_stairs[facing=north,half=bottom]"
+      ],
+      "allowOnRailway": false,
+      "avoidRoadCarriageway": true,
+      "autoOrientToWay": true
+    },
+    {
+      "id": "waste_basket",
+      "match": {
+        "amenity": "waste_basket|recycling"
+      },
+      "blocks": [
+        "minecraft:cauldron"
+      ],
+      "allowOnRailway": false,
+      "avoidRoadCarriageway": true
+    },
+    {
+      "id": "drinking_water",
+      "match": {
+        "amenity": "drinking_water"
+      },
+      "blocks": [
+        "minecraft:polished_andesite",
+        "minecraft:water_cauldron[level=3]"
+      ],
+      "allowOnRailway": false,
+      "avoidRoadCarriageway": true
+    },
+    {
+      "id": "bollard",
+      "match": {
+        "barrier": "bollard|cycle_barrier"
+      },
+      "blocks": [
+        "minecraft:polished_blackstone_wall"
+      ],
+      "allowOnRailway": false,
+      "avoidRoadCarriageway": true
+    },
+    {
+      "id": "buffer_stop",
+      "match": {
+        "railway": "buffer_stop"
+      },
+      "blocks": [
+        "minecraft:chiseled_stone_bricks",
+        "minecraft:red_concrete"
+      ],
+      "allowOnRailway": true,
+      "avoidRoadCarriageway": false
+    },
+    {
+      "id": "rail_switch",
+      "match": {
+        "railway": "switch"
+      },
+      "groundBlock": "minecraft:polished_andesite",
+      "blocks": [
+        "minecraft:lever[face=floor,facing=north]"
+      ],
+      "allowOnRailway": true,
+      "avoidRoadCarriageway": false,
+      "autoOrientToWay": true
+    },
+    {
+      "id": "subway_entrance_marker",
+      "match": {
+        "railway": "subway_entrance"
+      },
+      "blocks": [
+        "minecraft:polished_deepslate_wall",
+        "minecraft:sea_lantern"
+      ],
+      "allowOnRailway": false,
+      "avoidRoadCarriageway": true
+    },
+    {
+      "id": "bus_stop",
+      "match": {
+        "highway": "bus_stop"
+      },
+      "blocks": [
+        "minecraft:iron_bars",
+        "minecraft:iron_bars",
+        "minecraft:blue_concrete"
+      ],
+      "allowOnRailway": false,
+      "avoidRoadCarriageway": true,
+      "snapToRoadsideCurb": true
+    },
+    {
+      "id": "post_box",
+      "match": {
+        "amenity": "post_box"
+      },
+      "blocks": [
+        "minecraft:red_concrete"
+      ],
+      "allowOnRailway": false,
+      "avoidRoadCarriageway": true
+    },
+    {
+      "id": "picnic_table",
+      "match": {
+        "leisure": "picnic_table"
+      },
+      "blocks": [
+        "minecraft:oak_fence",
+        "minecraft:oak_pressure_plate"
+      ],
+      "allowOnRailway": false,
+      "avoidRoadCarriageway": true
+    },
+    {
+      "id": "bicycle_parking",
+      "match": {
+        "amenity": "bicycle_parking"
+      },
+      "blocks": [
+        "minecraft:iron_bars"
+      ],
+      "allowOnRailway": false,
+      "avoidRoadCarriageway": true
+    },
+    {
+      "id": "charging_station",
+      "match": {
+        "amenity": "charging_station"
+      },
+      "blocks": [
+        "minecraft:polished_deepslate",
+        "minecraft:sea_lantern"
+      ],
+      "allowOnRailway": false,
+      "avoidRoadCarriageway": true,
+      "snapToRoadsideCurb": true
+    },
+    {
+      "id": "gate",
+      "match": {
+        "barrier": "gate|lift_gate"
+      },
+      "blocks": [
+        "minecraft:oak_fence_gate[facing=north,open=true]"
+      ],
+      "allowOnRailway": false,
+      "avoidRoadCarriageway": false,
+      "autoOrientToWay": true
+    }
+  ]
+}
